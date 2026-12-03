@@ -6,11 +6,12 @@ Secrets are held as ``SecretStr`` and are never serialized by the API.
 from __future__ import annotations
 
 import logging
+import re
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _VALID_LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
@@ -53,6 +54,41 @@ class Settings(BaseSettings):
     openrouter_default_temperature: float = Field(default=0.0, ge=0, le=2)
     openrouter_default_max_tokens: int | None = Field(default=None, ge=1)
 
+    # RAG / knowledge base (Phase 2)
+    rag_enabled: bool = True
+    chroma_path: str = "./data/chroma"
+    chroma_collection: str = "agentops_documents"
+    embedding_provider: str = "fastembed"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_cache_dir: str = "./data/embeddings"
+    embedding_batch_size: int = Field(default=32, ge=1, le=256)
+    rag_chunk_size: int = Field(default=900, ge=100, le=8000)
+    rag_chunk_overlap: int = Field(default=150, ge=0, le=4000)
+    rag_top_k: int = Field(default=4, ge=1, le=50)
+    rag_max_top_k: int = Field(default=20, ge=1, le=100)
+    rag_min_similarity: float = Field(default=0.0, ge=-1, le=1)
+    rag_max_context_chars: int = Field(default=12_000, ge=1000, le=200_000)
+    rag_max_document_chars: int = Field(default=2_000_000, ge=1000, le=50_000_000)
+    rag_max_upload_bytes: int = Field(default=10_000_000, ge=1000, le=100_000_000)
+    rag_citation_excerpt_chars: int = Field(default=320, ge=80, le=2000)
+    rag_answer_max_tokens: int | None = Field(default=None, ge=1, le=100_000)
+
+    # MCP / tool servers (Phase 3)
+    mcp_enabled: bool = True
+    mcp_knowledge_enabled: bool = True
+    mcp_research_enabled: bool = True
+    mcp_connect_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
+    mcp_tool_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
+    mcp_tool_cache_seconds: int = Field(default=300, ge=0, le=86_400)
+    mcp_server_api_base_url: str = "http://127.0.0.1:8000"
+    mcp_server_api_prefix: str = "/api/v1"
+    mcp_server_http_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
+    mcp_research_allow_private_hosts: bool = False
+    mcp_research_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
+    mcp_research_max_bytes: int = Field(default=2_000_000, ge=1000, le=50_000_000)
+    mcp_research_max_chars: int = Field(default=20_000, ge=1000, le=200_000)
+    mcp_research_user_agent: str = "AgentOpsAI/0.1 (+local research tool)"
+
     @field_validator("log_level")
     @classmethod
     def _validate_log_level(cls, value: str) -> str:
@@ -61,7 +97,7 @@ class Settings(BaseSettings):
             raise ValueError(f"LOG_LEVEL must be one of {sorted(_VALID_LOG_LEVELS)}")
         return normalized
 
-    @field_validator("api_prefix")
+    @field_validator("api_prefix", "mcp_server_api_prefix")
     @classmethod
     def _validate_api_prefix(cls, value: str) -> str:
         prefix = value.strip()
@@ -95,7 +131,7 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("openrouter_base_url", "openrouter_catalog_url")
+    @field_validator("openrouter_base_url", "openrouter_catalog_url", "mcp_server_api_base_url")
     @classmethod
     def _validate_http_url(cls, value: str) -> str:
         normalized = value.strip().rstrip("/")
@@ -103,6 +139,41 @@ class Settings(BaseSettings):
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("URL must be an absolute http(s) URL")
         return normalized
+
+    @field_validator("embedding_provider")
+    @classmethod
+    def _validate_embedding_provider(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized != "fastembed":
+            raise ValueError("EMBEDDING_PROVIDER must be 'fastembed'")
+        return normalized
+
+    @field_validator("chroma_path", "embedding_cache_dir")
+    @classmethod
+    def _validate_local_path(cls, value: str) -> str:
+        path = value.strip()
+        if not path:
+            raise ValueError("Path must not be empty")
+        return path
+
+    @field_validator("chroma_collection")
+    @classmethod
+    def _validate_collection_name(cls, value: str) -> str:
+        name = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{1,61}[A-Za-z0-9]", name):
+            raise ValueError(
+                "CHROMA_COLLECTION must be 3-63 characters using letters, digits, "
+                "underscores, or hyphens, and must start and end with a letter or digit"
+            )
+        return name
+
+    @model_validator(mode="after")
+    def _validate_rag_limits(self) -> Settings:
+        if self.rag_chunk_overlap >= self.rag_chunk_size:
+            raise ValueError("RAG_CHUNK_OVERLAP must be smaller than RAG_CHUNK_SIZE")
+        if self.rag_top_k > self.rag_max_top_k:
+            raise ValueError("RAG_TOP_K must not exceed RAG_MAX_TOP_K")
+        return self
 
     @property
     def cors_origin_list(self) -> list[str]:

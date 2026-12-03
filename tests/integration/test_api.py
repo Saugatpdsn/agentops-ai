@@ -20,6 +20,8 @@ def _settings(**overrides) -> Settings:
         "openrouter_model": "test/primary",
         "openrouter_fallback_model": None,
         "openrouter_validate_models": False,
+        "rag_enabled": False,
+        "mcp_enabled": False,
     }
     values.update(overrides)
     return Settings(**values)
@@ -78,6 +80,8 @@ def test_info_never_leaks_api_key() -> None:
     body = response.json()
     assert body["llm"]["configured"] is True
     assert body["features"]["mcp"] is False
+    assert body["mcp"]["enabled"] is False
+    assert body["mcp"]["servers"] == []
     assert body["features"]["langfuse"] is False
 
 

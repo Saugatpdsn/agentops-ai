@@ -1,8 +1,10 @@
 """AgentOps AI FastAPI application factory.
 
 Phase 1 exposes the centralized OpenRouter gateway, model metadata, and health
-endpoints. Later phases add RAG, MCP, LangGraph, caching, observability, evals,
-and the Streamlit dashboard.
+endpoints. Phase 2 adds local document ingestion, ChromaDB retrieval, and
+grounded answers with citations. Phase 3 adds MCP server discovery and tool
+invocation. Later phases add LangGraph, caching, observability, evals, and the
+Streamlit dashboard.
 """
 
 from __future__ import annotations
@@ -13,13 +15,17 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.errors import register_exception_handlers
-from app.api.routes import chat, health, info
+from app.api.routes import chat, health, info, knowledge, mcp, rag
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.core.request_context import RequestContextMiddleware
 from app.llm.catalog import ModelCatalog
 from app.llm.registry import ModelRegistry
 from app.llm.service import OpenRouterLLMService
+from app.mcp.client import MCPClientService
+from app.rag.embeddings import build_embedding_provider
+from app.rag.service import RAGService
+from app.rag.store import ChromaChunkStore
 
 logger = get_logger(__name__)
 
@@ -33,6 +39,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     catalog = ModelCatalog(settings)
     registry = ModelRegistry(settings, catalog)
     llm_service = OpenRouterLLMService(settings, registry, catalog)
+    embeddings = build_embedding_provider(settings)
+    rag_store = ChromaChunkStore(settings, embeddings)
+    rag_service = RAGService(settings, rag_store, embeddings, llm_service)
+    mcp_service = MCPClientService(settings, registry)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -44,11 +54,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "environment": settings.environment,
                 "llm_configured": settings.has_openrouter_api_key
                 and bool(settings.agent_model),
+                "rag_enabled": settings.rag_enabled,
+                "embedding_model": settings.embedding_model,
+                "mcp_enabled": settings.mcp_enabled,
+                "mcp_servers": (
+                    [server.name for server in mcp_service.servers]
+                    if settings.mcp_enabled
+                    else []
+                ),
             },
         )
         try:
             yield
         finally:
+            await rag_service.aclose()
             await llm_service.aclose()
             logger.info("app_stopped", extra={"service": settings.app_name})
 
@@ -57,7 +76,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version=settings.app_version,
         description=(
             "AI knowledge assistant backend. Phase 1 provides the centralized "
-            "OpenRouter LLM gateway with verified model capabilities."
+            "OpenRouter LLM gateway with verified model capabilities. Phase 2 "
+            "adds local document ingestion, semantic search, and grounded "
+            "answers with citations. Phase 3 adds MCP tool discovery and "
+            "invocation."
         ),
         lifespan=lifespan,
         docs_url="/docs",
@@ -69,6 +91,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.model_catalog = catalog
     app.state.model_registry = registry
     app.state.llm_service = llm_service
+    app.state.rag_store = rag_store
+    app.state.rag_service = rag_service
+    app.state.mcp_service = mcp_service
 
     app.add_middleware(RequestContextMiddleware)
     origins = settings.cors_origin_list
@@ -84,6 +109,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(info.router, prefix=settings.api_prefix)
     app.include_router(chat.router, prefix=settings.api_prefix)
+    app.include_router(knowledge.router, prefix=settings.api_prefix)
+    app.include_router(rag.router, prefix=settings.api_prefix)
+    app.include_router(mcp.router, prefix=settings.api_prefix)
 
     register_exception_handlers(app)
 

@@ -25,4 +25,5 @@ def settings() -> Settings:
         openrouter_validate_models=False,
         openrouter_max_retries=0,
         openrouter_default_temperature=0.0,
+        rag_enabled=False,
     )

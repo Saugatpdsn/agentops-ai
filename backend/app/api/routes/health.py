@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Response
 
-from app.api.deps import SettingsDep
+from app.api.deps import RAGServiceDep, SettingsDep
 from app.core.context import get_request_id
 from app.schemas import HealthResponse, ReadinessCheck, ReadinessResponse
 
@@ -23,7 +23,11 @@ async def health(settings: SettingsDep) -> HealthResponse:
 
 
 @router.get("/health/ready", response_model=ReadinessResponse)
-async def readiness(settings: SettingsDep, response: Response) -> ReadinessResponse:
+async def readiness(
+    settings: SettingsDep,
+    rag_service: RAGServiceDep,
+    response: Response,
+) -> ReadinessResponse:
     checks = [
         ReadinessCheck(
             name="openrouter_api_key",
@@ -36,6 +40,15 @@ async def readiness(settings: SettingsDep, response: Response) -> ReadinessRespo
             detail=settings.agent_model or "OPENROUTER_MODEL is not set",
         ),
     ]
+    if settings.rag_enabled:
+        rag_ok, rag_detail = await rag_service.health()
+        checks.append(
+            ReadinessCheck(
+                name="knowledge_base",
+                ok=rag_ok,
+                detail=rag_detail,
+            )
+        )
     ready = all(check.ok for check in checks)
     if not ready:
         response.status_code = 503

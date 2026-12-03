@@ -115,6 +115,75 @@ class InvalidProviderResponseError(AppError):
     status_code = 502
 
 
+class RagDisabledError(AppError):
+    code = "rag_disabled"
+    status_code = 503
+
+
+class KnowledgeBaseUnavailableError(AppError):
+    code = "knowledge_base_unavailable"
+    status_code = 503
+    retryable = True
+
+
+class EmbeddingModelError(AppError):
+    code = "embedding_model_unavailable"
+    status_code = 503
+    retryable = True
+
+
+class DocumentNotFoundError(AppError):
+    code = "document_not_found"
+    status_code = 404
+
+
+class UnsupportedDocumentError(AppError):
+    code = "unsupported_document_type"
+    status_code = 415
+
+
+class DocumentTooLargeError(AppError):
+    code = "document_too_large"
+    status_code = 413
+
+
+class DocumentParseError(AppError):
+    code = "document_parse_error"
+    status_code = 422
+
+
+class EmptyDocumentError(AppError):
+    code = "empty_document"
+    status_code = 422
+
+
+class MCPDisabledError(AppError):
+    code = "mcp_disabled"
+    status_code = 503
+
+
+class MCPServerError(AppError):
+    code = "mcp_server_unavailable"
+    status_code = 503
+    retryable = True
+
+
+class MCPTimeoutError(AppError):
+    code = "mcp_timeout"
+    status_code = 504
+    retryable = True
+
+
+class MCPToolNotFoundError(AppError):
+    code = "mcp_tool_not_found"
+    status_code = 404
+
+
+class MCPToolCallError(AppError):
+    code = "mcp_tool_call_failed"
+    status_code = 502
+
+
 def sanitize_provider_message(value: Any, *, limit: int = 500) -> str:
     """Redact credentials and truncate provider messages before logging/returning."""
 

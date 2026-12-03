@@ -101,3 +101,73 @@ def test_invalid_base_url_is_rejected() -> None:
 def test_invalid_timeout_is_rejected() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, openrouter_timeout_seconds=0)
+
+
+def test_rag_defaults_are_configured() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.rag_enabled is True
+    assert settings.embedding_provider == "fastembed"
+    assert settings.embedding_model == "BAAI/bge-small-en-v1.5"
+    assert settings.rag_chunk_overlap < settings.rag_chunk_size
+    assert settings.rag_top_k <= settings.rag_max_top_k
+
+
+def test_rag_overlap_must_be_smaller_than_chunk_size() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, rag_chunk_size=200, rag_chunk_overlap=200)
+
+
+def test_rag_top_k_must_not_exceed_max() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, rag_top_k=10, rag_max_top_k=5)
+
+
+def test_invalid_embedding_provider_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, embedding_provider="remote")
+
+
+def test_invalid_collection_name_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, chroma_collection="bad name!")
+
+
+def test_empty_chroma_path_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, chroma_path="   ")
+
+
+def test_mcp_defaults_are_configured() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.mcp_enabled is True
+    assert settings.mcp_knowledge_enabled is True
+    assert settings.mcp_research_enabled is True
+    assert settings.mcp_server_api_prefix == "/api/v1"
+    assert settings.mcp_research_allow_private_hosts is False
+    assert settings.mcp_connect_timeout_seconds > 0
+
+
+def test_mcp_server_prefix_is_normalized() -> None:
+    settings = Settings(_env_file=None, mcp_server_api_prefix="/internal/v1/")
+
+    assert settings.mcp_server_api_prefix == "/internal/v1"
+
+
+def test_invalid_mcp_server_prefix_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, mcp_server_api_prefix="internal/v1")
+
+
+def test_invalid_mcp_server_base_url_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, mcp_server_api_base_url="ftp://127.0.0.1:8000")
+
+
+def test_invalid_mcp_timeouts_are_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, mcp_connect_timeout_seconds=0)
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, mcp_tool_timeout_seconds=0)

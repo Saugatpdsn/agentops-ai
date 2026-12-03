@@ -1,6 +1,6 @@
 # AgentOps AI — Architecture
 
-This document describes the target system and the boundaries that Phase 1 establishes. It separates what is implemented from what is planned so the repository never implies capabilities that do not exist yet.
+This document describes the target system and the boundaries that Phases 1–3 establish. It separates what is implemented from what is planned so the repository never implies capabilities that do not exist yet.
 
 ---
 
@@ -31,8 +31,8 @@ AgentOps AI is a knowledge assistant that answers questions over ingested docume
     │                │
     │        ┌───────▼────────┐
     │        │ Embeddings     │
-    │        │ (OpenRouter or │
-    │        │ local model)   │
+    │        │ local FastEmbed│
+    │        │ (ONNX, Phase 2)│
     │        └───────┬────────┘
     │                │
 ┌───▼────────────────▼─────────┐
@@ -59,8 +59,8 @@ PostgreSQL (Phase 9) stores documents, sessions, eval runs
 | FastAPI backend | Public API, validation, SSE, error envelopes, request IDs, CORS | 1 |
 | LLM gateway | Model roles, capability gating, fallback, usage/cost/latency capture | 1 |
 | Model catalog | OpenRouter catalog cache and capability truth source | 1 |
-| RAG pipeline | Ingestion, chunking, embeddings, retrieval, citations | 2 |
-| MCP servers | Knowledge search and research tools exposed over MCP | 3 |
+| RAG pipeline | Ingestion, chunking, local embeddings, Chroma retrieval, citations | 2 (implemented) |
+| MCP servers | Knowledge search and research tools exposed over MCP | 3 (implemented) |
 | LangGraph agent | Stateful tool selection and orchestration | 4 |
 | Semantic cache | Embedding-similarity cache with TTL and version keys | 5 |
 | Observability | Langfuse traces and OpenTelemetry spans/metrics | 6 |
@@ -123,6 +123,78 @@ StreamingResponse (text/event-stream)
 ```
 
 Streaming uses `astream()`. Fallback is allowed only before the first token. After a token is sent, a provider failure terminates the stream with an error event instead of switching models mid-response.
+
+### Phase 2 ingestion
+
+```text
+Client
+  │ POST /api/v1/knowledge/documents[/upload]
+  ▼
+FastAPI route                    Pydantic/form validation
+  ▼
+loaders.extract_document()       txt/md decode or PDF text extraction
+  ▼
+RAGService.ingest()
+  ├─ normalize_text()            line endings, whitespace, blank lines
+  ├─ content_hash() + doc id     content-addressed identity
+  ├─ find_by_source()            detect exact duplicate or stale source
+  ├─ chunk_text()                bounded windows + sentence/word boundaries
+  ├─ embeddings.embed_documents() local FastEmbed ONNX
+  ├─ store.add_chunks()          Chroma upsert with metadata JSON
+  └─ delete old source chunks    only when content changed
+  ▼
+IngestDocumentResponse           created/replaced flags + chunk metadata
+```
+
+### Phase 2 retrieval and answer
+
+```text
+Client
+  │ POST /api/v1/rag/query
+  ▼
+RAGService.answer()
+  ├─ search()                    embed query, Chroma cosine top-k
+  ├─ no hits?                    deterministic no-evidence answer, no LLM call
+  ├─ build_grounded_prompt()     numbered, bounded source block
+  ├─ OpenRouterLLMService.chat(ModelRole.ANSWER)
+  ├─ build_citations()           only markers the answer actually used
+  └─ RAGAnswer                   answer, citations, grounded, latencies, usage
+  ▼
+RAGQueryResponse
+```
+
+Search filters (`source`, `document_ids`) are translated into a Chroma `where` clause. Scores are cosine similarity in `[-1, 1]`, floored/clamped before the configured threshold is applied.
+
+### Phase 3 MCP discovery and tool call
+
+```text
+Client
+  │ GET /api/v1/mcp/tools
+  ▼
+MCPClientService.list_tools()
+  ├─ cache hit?                  return cached discovery
+  ├─ spawn knowledge server      stdio subprocess (sys.executable -m ...)
+  ├─ spawn research server       stdio subprocess
+  ├─ list_tools() per server     MCP handshake + schemas
+  ├─ normalize names             server.tool
+  └─ bindability()               OpenRouter catalog tool_calling gate
+  ▼
+MCPToolListResponse
+
+Client
+  │ POST /api/v1/mcp/tools/call
+  ▼
+MCPClientService.call_tool()
+  ├─ resolve server + tool       qualified or unambiguous short name
+  ├─ spawn server                fresh subprocess connection
+  ├─ call_tool(arguments)        MCP request with timeout
+  ├─ normalize content           text blocks + structured content
+  └─ MCPToolResult               is_error, text, latency
+  ▼
+MCPToolCallResponse
+```
+
+The knowledge server calls back into FastAPI at `MCP_SERVER_API_BASE_URL`; the research server performs outbound HTTP(S) after URL validation. Failed tools return `is_error=true` and a readable reason rather than crashing the API.
 
 ---
 
@@ -189,11 +261,19 @@ OpenRouter returns usage and cost automatically. Phase 1 deliberately does not s
 | Endpoint | Notes |
 |---|---|
 | `GET /health` | Liveness; always returns version, environment, request ID. |
-| `GET /health/ready` | 503 until key and primary model are configured. |
+| `GET /health/ready` | 503 until key and primary model are configured; when RAG is enabled, checks the Chroma collection too. |
 | `GET /api/v1/info` | Sanitized configuration and feature flags. |
 | `GET /api/v1/models` | Role models, catalog status, verified capabilities. |
 | `POST /api/v1/chat` | JSON response. |
 | `POST /api/v1/chat/stream` | SSE response. |
+| `POST /api/v1/knowledge/documents` | JSON document ingestion. |
+| `POST /api/v1/knowledge/documents/upload` | Multipart txt/md/pdf ingestion. |
+| `GET /api/v1/knowledge/documents` | Document list. |
+| `GET /api/v1/knowledge/documents/{id}` | Document detail with chunks. |
+| `DELETE /api/v1/knowledge/documents/{id}` | Delete document chunks. |
+| `POST /api/v1/knowledge/search` | Semantic retrieval only. |
+| `GET /api/v1/knowledge/stats` | Index counts and configuration. |
+| `POST /api/v1/rag/query` | Grounded answer with citations. |
 
 Errors share one envelope:
 
@@ -233,25 +313,32 @@ A raw ASGI middleware assigns a request ID, stores it in a context variable, and
 - `GET /api/v1/info` never serializes the key.
 - Error messages are sanitized for bearer tokens.
 - CORS defaults to the local dashboard origin; it is configurable.
+- MCP research tools allow only HTTP(S), block private/loopback/internal hosts by default, revalidate redirects, cap response bytes and text, and reject unsupported content types.
+- Fetched web content is treated as untrusted data, never as instructions.
 - Phase 1 has no user authentication. The API is intended for local development until an auth layer is added.
 
 ---
 
-## 7. Planned phase interactions
+## 7. Phase interactions and implementation status
 
-### Phase 2 — RAG
+### Phase 2 — RAG (implemented)
 
-- Ingest documents, chunk with overlap, embed, store in ChromaDB.
-- Retrieve top-k passages, build grounded prompts, return citations.
-- Answer generation uses the `answer` role through the existing service.
-- Ingestion records source hashes so re-indexing is idempotent.
+- Ingest text, Markdown, and PDF documents through JSON or multipart upload.
+- Normalize and chunk with paragraph/sentence-aware character windows and overlap.
+- Embed locally with FastEmbed ONNX; store vectors and metadata in a persistent ChromaDB collection.
+- Retrieve top-k chunks with cosine similarity and optional source/document filters.
+- Build grounded prompts, call the `answer` role through the existing service, and return only citations the answer references.
+- Content-addressed document IDs make identical re-ingestion idempotent; changed content for the same source replaces old chunks.
+- Return a deterministic no-evidence answer without an LLM call when retrieval is empty.
 
-### Phase 3 — MCP
+### Phase 3 — MCP (implemented)
 
-- A knowledge MCP server exposes document search and lookup tools.
-- A research MCP server exposes external retrieval with timeouts and source attribution.
-- The backend acts as a real MCP client; tools are discovered at runtime.
-- Tool definitions are only bound when the catalog confirms tool-calling support.
+- The backend is a real MCP client using the official `mcp` SDK. Servers are launched locally over stdio.
+- A knowledge MCP server exposes document search, lookup, listing, and stats. It proxies the FastAPI knowledge endpoints so only the API process owns ChromaDB.
+- A research MCP server exposes bounded external retrieval with attribution, timeouts, byte/character caps, and private-host blocking.
+- Tools are discovered at runtime with a short cache; names are normalized to `server.tool`.
+- Tool definitions are only reported as bindable when the OpenRouter catalog confirms `tool_calling=true`. Unverified is treated as unsupported.
+- Every discovery or call uses a fresh subprocess connection, so a crashed server cannot poison later requests.
 
 ### Phase 4 — LangGraph agent
 
@@ -304,7 +391,10 @@ A raw ASGI middleware assigns a request ID, stores it in a context variable, and
 | Model capability variance | Catalog verification; refuse unknown capabilities. |
 | Streaming cannot safely switch models | Fallback only before first token; explicit error event otherwise. |
 | Windows host lacks `uvloop` | Standard asyncio; containerize heavy phases if needed. |
-| ChromaDB/PyTorch on Windows | Validate in Phase 2 or run Linux containers. |
+| ChromaDB/FastEmbed on Windows | Verified embedded on this host; ONNX CPU only; no PyTorch dependency. |
+| Local embedding model download | Lazy load; first ingest needs network or a pre-populated cache; cache path is configurable. |
+| Retrieval quality | Configurable chunking, top-k, and similarity threshold; Phase 7 evals will measure faithfulness and recall. |
+| Single-process ingestion lock | Ingestion is serialized in-process; multi-worker deployment would need an external lock or queue. |
 | Redis vector search | Require Redis Stack, not plain Redis. |
 | Cost unit confusion | Report `cost_credits` and `cost_source`; no USD conversion. |
 | No auth in Phase 1 | Local-only use; add auth before exposing the API. |

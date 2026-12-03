@@ -2,13 +2,15 @@
 
 AgentOps AI is an AI engineering portfolio project that will combine **MCP tool use, LLM observability, evaluations, RAG, and semantic caching** into one integrated knowledge assistant.
 
-This repository currently contains **Phase 1: the project foundation and the centralized OpenRouter LLM gateway**. Later phases add RAG, MCP servers, LangGraph orchestration, Redis semantic caching, Langfuse/OpenTelemetry, Ragas evaluations, the Streamlit dashboard, PostgreSQL, and Docker Compose.
+This repository currently contains **Phase 1 (the centralized OpenRouter LLM gateway), Phase 2 (local document RAG with citations), and Phase 3 (MCP client plus knowledge and research tool servers)**. Later phases add the LangGraph agent, Redis semantic caching, Langfuse/OpenTelemetry, Ragas evaluations, the Streamlit dashboard, PostgreSQL, and Docker Compose.
 
-> Phase 1 is real, runnable, and tested. It is not a full implementation of the final system yet. The roadmap and current limitations are listed below.
+> Phases 1–3 are real, runnable, and tested. The roadmap and current limitations are listed below.
 
 ---
 
-## Phase 1 status
+## Phase status
+
+### Phase 1 — foundation and OpenRouter gateway
 
 Implemented and verified:
 
@@ -27,11 +29,42 @@ Implemented and verified:
 - Capability-gated tool binding and structured-output helpers.
 - FastAPI health, readiness, info, model metadata, chat, and streaming endpoints.
 - Request IDs, CORS, consistent error envelopes, and structured JSON logging.
-- 67 automated tests passing; 1 credential-gated live test skipped by default.
 - Live smoke check against the real public OpenRouter model catalog passed.
-- README, architecture notes, and `.env.example`.
 
-Not implemented yet (later phases): RAG/ChromaDB, MCP servers and client, LangGraph agent, Redis semantic cache, Langfuse, OpenTelemetry, Ragas evaluations, Streamlit dashboard, PostgreSQL/Alembic, Docker Compose.
+### Phase 2 — local RAG with citations
+
+Implemented and verified:
+
+- Text, Markdown, and PDF ingestion through JSON and multipart upload.
+- Paragraph/sentence-aware character chunking with word-boundary overlap.
+- Local CPU embeddings via FastEmbed (`BAAI/bge-small-en-v1.5`, 384 dimensions), no embeddings API key.
+- ChromaDB persistent local collection with cosine similarity.
+- Idempotent re-ingestion and source-based replacement of stale chunks.
+- Semantic search with source and document filters, similarity threshold, and top-k limits.
+- Grounded answer generation through the existing `answer` role and OpenRouter service.
+- Citations limited to the sources the model actually references, with excerpts and character offsets.
+- Deterministic no-evidence answer that skips the LLM when retrieval is empty.
+- Document listing, detail, deletion, and knowledge-base statistics endpoints.
+- RAG readiness check and honest feature flags in `/api/v1/info`.
+- Real FastEmbed + Chroma end-to-end smoke test passed on this Windows host.
+
+Not implemented yet (later phases): LangGraph agent, Redis semantic cache, Langfuse, OpenTelemetry, Ragas evaluations, Streamlit dashboard, PostgreSQL/Alembic, Docker Compose.
+
+### Phase 3 — MCP client and tool servers
+
+Implemented and verified:
+
+- Real MCP client over stdio using the official `mcp` SDK, launched by the backend.
+- Runtime tool discovery with a configurable cache and per-operation connections.
+- Knowledge MCP server exposing search, document detail, listing, and stats tools.
+- Research MCP server exposing bounded URL fetching with attribution.
+- SSRF protections: HTTP(S) only, private/loopback hosts blocked by default, redirect revalidation, response byte caps, and text caps.
+- HTML-to-text extraction without a browser dependency.
+- Qualified tool names, argument forwarding, and normalized text/structured results.
+- Capability-gated bindability using the OpenRouter catalog: unverified models are not reported as tool-capable.
+- `GET /api/v1/mcp/servers`, `GET /api/v1/mcp/tools`, and `POST /api/v1/mcp/tools/call`.
+- MCP readiness/feature reporting in `/api/v1/info`.
+- Real end-to-end smoke test: API → MCP client → knowledge server → HTTP API → FastEmbed → Chroma retrieval.
 
 ---
 
@@ -102,14 +135,98 @@ curl.exe -N -X POST http://localhost:8000/api/v1/chat/stream `
   -d "{\"message\":\"Hello\"}"
 ```
 
-### 5. Run tests and lint
+### 5. Ingest a document and ask a grounded question
+
+The first ingestion downloads the embedding model (about 90 MB) and caches it under `./data/embeddings`.
+
+```powershell
+$body = @{
+  title = "Refund policy"
+  source = "refunds.md"
+  content = "Customers may request a refund within 30 days of purchase. Shipping damage must be reported within seven days."
+  metadata = @{ team = "support" }
+} | ConvertTo-Json -Depth 4
+
+Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/v1/knowledge/documents `
+  -ContentType "application/json" `
+  -Body $body
+```
+
+Search the indexed chunks:
+
+```powershell
+$query = @{ query = "How long do refunds take?"; top_k = 3 } | ConvertTo-Json
+Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/v1/knowledge/search `
+  -ContentType "application/json" `
+  -Body $query
+```
+
+Ask a grounded question. This step needs `OPENROUTER_API_KEY` and `OPENROUTER_MODEL`:
+
+```powershell
+$question = @{ question = "What is the refund window?" } | ConvertTo-Json
+Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/v1/rag/query `
+  -ContentType "application/json" `
+  -Body $question
+```
+
+You can also upload a file:
+
+```powershell
+curl.exe -X POST http://localhost:8000/api/v1/knowledge/documents/upload `
+  -F "file=@C:\path\to\policy.pdf" `
+  -F "metadata={\"team\":\"support\"}"
+```
+
+### 6. Discover and call MCP tools
+
+The backend launches both MCP servers locally as stdio subprocesses.
+
+```powershell
+Invoke-RestMethod http://localhost:8000/api/v1/mcp/tools?refresh=true | ConvertTo-Json -Depth 8
+```
+
+Call the knowledge tool. It reaches the API through `MCP_SERVER_API_BASE_URL`, so keep the address in sync with uvicorn.
+
+```powershell
+$body = @{
+  tool = "knowledge.search_documents"
+  arguments = @{ query = "How long do refunds take?"; top_k = 3 }
+} | ConvertTo-Json -Depth 5
+
+Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/v1/mcp/tools/call `
+  -ContentType "application/json" `
+  -Body $body
+```
+
+Call the research tool:
+
+```powershell
+$body = @{
+  tool = "research.fetch_url"
+  arguments = @{ url = "https://example.com" }
+} | ConvertTo-Json -Depth 5
+
+Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/v1/mcp/tools/call `
+  -ContentType "application/json" `
+  -Body $body
+```
+
+The first discovery or call starts the servers and takes a few seconds. Tool discovery is cached for `MCP_TOOL_CACHE_SECONDS`.
+
+### 7. Run tests and lint
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
 .\.venv\Scripts\python.exe -m ruff check backend tests
 ```
 
-Expected: **67 passed, 1 skipped** (the live test is skipped without credentials).
+Expected: **161 passed, 2 skipped**. Both skipped tests are opt-in live tests (OpenRouter completion and real embedding download).
 
 ---
 
@@ -139,8 +256,39 @@ All settings are environment variables, loaded from `.env` when present.
 | `CORS_ORIGINS` | No | `http://localhost:8501` | Comma-separated CORS origins. |
 | `LOG_LEVEL` | No | `INFO` | JSON log level. |
 | `ENVIRONMENT` | No | `development` | `development`, `test`, or `production`. |
+| `RAG_ENABLED` | No | `true` | Enable the knowledge base and RAG endpoints. |
+| `EMBEDDING_PROVIDER` | No | `fastembed` | Only `fastembed` is supported. |
+| `EMBEDDING_MODEL` | No | `BAAI/bge-small-en-v1.5` | Local FastEmbed ONNX model (384 dimensions). |
+| `EMBEDDING_CACHE_DIR` | No | `./data/embeddings` | Model download/cache directory. |
+| `EMBEDDING_BATCH_SIZE` | No | `32` | Documents per embedding batch (1–256). |
+| `CHROMA_PATH` | No | `./data/chroma` | Local ChromaDB persistence directory. |
+| `CHROMA_COLLECTION` | No | `agentops_documents` | Chroma collection name. |
+| `RAG_CHUNK_SIZE` | No | `900` | Maximum characters per chunk (100–8000). |
+| `RAG_CHUNK_OVERLAP` | No | `150` | Overlap characters; must be below chunk size. |
+| `RAG_TOP_K` | No | `4` | Default retrieval count. |
+| `RAG_MAX_TOP_K` | No | `20` | Hard upper bound for retrieval. |
+| `RAG_MIN_SIMILARITY` | No | `0.0` | Minimum cosine similarity for a hit. |
+| `RAG_MAX_CONTEXT_CHARS` | No | `12000` | Prompt context budget. |
+| `RAG_MAX_DOCUMENT_CHARS` | No | `2000000` | Maximum normalized document size. |
+| `RAG_MAX_UPLOAD_BYTES` | No | `10000000` | Maximum upload size. |
+| `RAG_CITATION_EXCERPT_CHARS` | No | `320` | Citation excerpt length. |
+| `RAG_ANSWER_MAX_TOKENS` | No | unset | Answer token limit; provider default when unset. |
+| `MCP_ENABLED` | No | `true` | Enable MCP discovery and invocation. |
+| `MCP_KNOWLEDGE_ENABLED` | No | `true` | Launch the knowledge MCP server. |
+| `MCP_RESEARCH_ENABLED` | No | `true` | Launch the research MCP server. |
+| `MCP_CONNECT_TIMEOUT_SECONDS` | No | `10` | MCP startup/connect timeout. |
+| `MCP_TOOL_TIMEOUT_SECONDS` | No | `30` | MCP tool read timeout. |
+| `MCP_TOOL_CACHE_SECONDS` | No | `300` | Tool-discovery cache TTL. |
+| `MCP_SERVER_API_BASE_URL` | No | `http://127.0.0.1:8000` | API base URL used by the knowledge server. |
+| `MCP_SERVER_API_PREFIX` | No | `/api/v1` | API prefix used by the knowledge server. |
+| `MCP_SERVER_HTTP_TIMEOUT_SECONDS` | No | `15` | Knowledge server HTTP timeout. |
+| `MCP_RESEARCH_ALLOW_PRIVATE_HOSTS` | No | `false` | Allow private/local research targets. Keep false. |
+| `MCP_RESEARCH_TIMEOUT_SECONDS` | No | `15` | Research request timeout. |
+| `MCP_RESEARCH_MAX_BYTES` | No | `2000000` | Maximum research response bytes. |
+| `MCP_RESEARCH_MAX_CHARS` | No | `20000` | Maximum extracted research characters. |
+| `MCP_RESEARCH_USER_AGENT` | No | `AgentOpsAI/0.1 (+local research tool)` | Outbound research user agent. |
 
-Later-phase variables (`DATABASE_URL`, `REDIS_URL`, embedding settings, Langfuse keys) are present in `.env.example` with comments and are not consumed by Phase 1.
+Later-phase variables (`DATABASE_URL`, `REDIS_URL`, Langfuse keys) are present in `.env.example` with comments and are not consumed yet.
 
 ---
 
@@ -149,11 +297,22 @@ Later-phase variables (`DATABASE_URL`, `REDIS_URL`, embedding settings, Langfuse
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Liveness with version and request ID. |
-| `GET` | `/health/ready` | Checks API key and primary model are configured. Returns `503` when not ready. |
+| `GET` | `/health/ready` | Checks API key and primary model; when RAG is enabled, also checks the Chroma collection. Returns `503` when not ready. |
 | `GET` | `/api/v1/info` | Sanitized runtime configuration and honest feature flags. |
 | `GET` | `/api/v1/models` | Configured roles, catalog metadata, and verified capabilities. `?refresh=true` bypasses the catalog cache. |
 | `POST` | `/api/v1/chat` | Non-streaming chat through OpenRouter. |
 | `POST` | `/api/v1/chat/stream` | SSE stream of `token`, `done`, and `error` events. |
+| `POST` | `/api/v1/knowledge/documents` | Ingest raw text/Markdown as a document. |
+| `POST` | `/api/v1/knowledge/documents/upload` | Upload a `.txt`, `.md`, or `.pdf` file. |
+| `GET` | `/api/v1/knowledge/documents` | List ingested documents. |
+| `GET` | `/api/v1/knowledge/documents/{id}` | Document summary plus ordered chunks. |
+| `DELETE` | `/api/v1/knowledge/documents/{id}` | Delete a document and its chunks. |
+| `POST` | `/api/v1/knowledge/search` | Semantic chunk search with optional filters. |
+| `GET` | `/api/v1/knowledge/stats` | Document/chunk counts and index configuration. |
+| `POST` | `/api/v1/rag/query` | Retrieve evidence and produce a grounded, cited answer. |
+| `GET` | `/api/v1/mcp/servers` | MCP server connection status and tool counts. |
+| `GET` | `/api/v1/mcp/tools` | Discovered MCP tools, schemas, and model bindability. `?refresh=true` bypasses the cache. |
+| `POST` | `/api/v1/mcp/tools/call` | Invoke an MCP tool with JSON arguments. |
 | `GET` | `/docs` | Swagger UI. |
 | `GET` | `/openapi.json` | OpenAPI schema. |
 
@@ -268,6 +427,93 @@ No cost is estimated or fabricated. `cost_credits` uses OpenRouter's reported cr
 
 ---
 
+## Knowledge base and RAG behavior
+
+### Ingestion
+
+`POST /knowledge/documents` accepts JSON with `title`, `content`, `source`, and optional flat `metadata`. `POST /knowledge/documents/upload` accepts `.txt`, `.md`, and `.pdf` files plus optional form fields for title, source, and metadata (JSON object).
+
+- Text is normalized (line endings, trailing spaces, excess blank lines).
+- PDFs are parsed with `pypdf`; scanned/image-only PDFs have no extractable text and are rejected with `empty_document`.
+- Document IDs are content-addressed from the source plus content hash.
+- Re-ingesting identical content for the same source is idempotent and returns `created=false`.
+- Re-ingesting changed content for the same source stores the new chunks and removes the old document.
+- Metadata values must be flat strings, numbers, or booleans.
+
+### Chunking and embeddings
+
+Chunking uses a character window with paragraph/sentence-aware break points and word-boundary overlap. Offsets in responses refer to the normalized text.
+
+Embeddings run locally on CPU through FastEmbed (`BAAI/bge-small-en-v1.5`, 384 dimensions). The model downloads once on first use into `EMBEDDING_CACHE_DIR`. ChromaDB receives supplied vectors and does not download or call an embedding model.
+
+### Retrieval and citations
+
+`POST /knowledge/search` returns the top chunks with cosine similarity scores and optional `source` / `document_ids` filters.
+
+`POST /rag/query`:
+
+1. Retrieves the top-k chunks.
+2. Returns a deterministic no-evidence answer **without calling the LLM** when nothing is retrieved.
+3. Builds a bounded source block, numbered `[1]…[n]`.
+4. Calls the existing `answer` role through `OpenRouterLLMService`.
+5. Returns only citations the model actually references with `[n]`, including source, chunk, score, excerpt, and offsets.
+
+`grounded` is `true` only when at least one valid citation is present. A model answer without citations is returned as `grounded=false`.
+
+### Persistence and concurrency
+
+ChromaDB persists to `CHROMA_PATH` using a cosine HNSW collection. Ingestion is serialized in-process to keep source replacement consistent. The collection records the embedding model; starting with a different model raises `knowledge_base_unavailable` until a new collection is used or the index is rebuilt.
+
+---
+
+## MCP behavior
+
+### Servers and tools
+
+The backend is a real MCP client. It launches configured servers as local stdio subprocesses with `sys.executable`.
+
+| Server | Tools | Purpose |
+|---|---|---|
+| `knowledge` | `search_documents`, `get_document`, `list_documents`, `knowledge_stats` | Proxy the local knowledge API. |
+| `research` | `fetch_url`, `fetch_urls` | Bounded public URL retrieval with attribution. |
+
+The knowledge server calls FastAPI instead of opening ChromaDB directly, so only one process owns the local index.
+
+### Discovery and invocation
+
+- `GET /api/v1/mcp/tools` starts each server, lists tools, and normalizes names to `server.tool`.
+- Discovery is cached for `MCP_TOOL_CACHE_SECONDS`; `?refresh=true` bypasses the cache.
+- Each discovery or call uses a fresh subprocess connection. A crashed server cannot break later requests, at the cost of a few seconds of startup latency.
+- `POST /api/v1/mcp/tools/call` accepts a qualified name (`research.fetch_url`), or an unqualified name when exactly one tool matches.
+
+### Bindability
+
+Tool discovery and tool binding are separate:
+
+- Tools are always discoverable when MCP is enabled.
+- `bindable` is `true` only when an `OPENROUTER_MODEL` is configured and the OpenRouter catalog confirms `tool_calling=true`.
+- An unverified capability is treated as unsupported, never assumed.
+- `capability_source` and `capability_error` explain the decision.
+
+Phase 4 will use this gate before binding tools to the LangGraph agent.
+
+### Research safety
+
+The research server is conservative by default:
+
+- Only HTTP and HTTPS are allowed.
+- `localhost`, loopback, private, link-local, multicast, reserved, and internal hosts are blocked.
+- Redirects are followed manually (maximum five) and every target is revalidated.
+- Response bytes and extracted characters are capped.
+- Unsupported content types are rejected.
+- Scripts, styles, and templates are removed from HTML.
+- Fetched content is treated as untrusted data, never as instructions.
+- `MCP_RESEARCH_ALLOW_PRIVATE_HOSTS=true` exists for local testing only.
+
+Expected tool failures are returned as MCP tool errors (`is_error=true`) with a readable reason. Unexpected Python exceptions are replaced by the MCP SDK with a generic message so internals are not leaked.
+
+---
+
 ## Error handling
 
 | Condition | HTTP status | Error code |
@@ -280,6 +526,20 @@ No cost is estimated or fabricated. `cost_credits` uses OpenRouter's reported cr
 | Timeout | `504` | `openrouter_timeout` |
 | Upstream provider failure | `502` | `openrouter_upstream_error` |
 | Unverified/unsupported capability | `503` | `model_capability_not_supported` |
+| RAG disabled | `503` | `rag_disabled` |
+| Chroma/collection unavailable | `503` | `knowledge_base_unavailable` |
+| Embedding model unavailable | `503` | `embedding_model_unavailable` |
+| Document not found | `404` | `document_not_found` |
+| Unsupported upload type | `415` | `unsupported_document_type` |
+| Upload or document too large | `413` | `document_too_large` |
+| PDF parse failure | `422` | `document_parse_error` |
+| Empty/unreadable document | `422` | `empty_document` |
+| MCP disabled | `503` | `mcp_disabled` |
+| MCP server unavailable | `503` | `mcp_server_unavailable` |
+| MCP server timeout | `504` | `mcp_timeout` |
+| MCP tool not found | `404` | `mcp_tool_not_found` |
+| MCP tool call failed | `502` | `mcp_tool_call_failed` |
+| Invalid request | `400` | `invalid_request` |
 | Request validation failure | `422` | `request_validation_error` |
 | Unknown route | `404` | `http_error` |
 | Unexpected server error | `500` | `internal_error` |
@@ -301,15 +561,17 @@ API keys and bearer tokens are redacted from provider error messages before logg
 
 ---
 
-## Observability in Phase 1
+## Observability
 
-Phase 1 establishes the correlation foundation:
+The correlation foundation covers Phases 1–3:
 
 - Every request gets an `X-Request-ID` (caller-supplied or generated).
 - The request ID is propagated through a context variable into service logs.
 - Logs are one JSON object per line on stdout with timestamp, level, logger, message, request ID, and request metadata.
 - Tokens, cost, latency, model, fallback state, and errors are logged per LLM call.
-- Prompts, completions, headers, and keys are **not** logged.
+- RAG logs ingestion (document, chunk count, characters, replacement, embedding model), retrieval (query length, top-k, hits, latency), and answers (retrieved count, prompt sources, citations, grounded, model, tokens, cost, latency).
+- MCP logs discovery (servers, connected count, tools), tool calls (server, tool, error flag, latency), server timeouts, and server failures.
+- Prompts, completions, document text, fetched page text, headers, and keys are **not** logged.
 
 Langfuse and OpenTelemetry spans are Phase 6. The current `GET /api/v1/info` feature flags explicitly report them as disabled.
 
@@ -327,7 +589,10 @@ agentops-ai/
 │       │   └── routes/
 │       │       ├── chat.py
 │       │       ├── health.py
-│       │       └── info.py
+│       │       ├── info.py
+│       │       ├── knowledge.py
+│       │       ├── mcp.py
+│       │       └── rag.py
 │       ├── core/
 │       │   ├── config.py
 │       │   ├── context.py
@@ -340,24 +605,54 @@ agentops-ai/
 │       │   ├── registry.py
 │       │   ├── service.py
 │       │   └── types.py
+│       ├── mcp/
+│       │   ├── client.py
+│       │   ├── servers/
+│       │   │   ├── knowledge_server.py
+│       │   │   └── research_server.py
+│       │   └── types.py
+│       ├── rag/
+│       │   ├── chunking.py
+│       │   ├── embeddings.py
+│       │   ├── loaders.py
+│       │   ├── prompts.py
+│       │   ├── service.py
+│       │   ├── store.py
+│       │   └── types.py
 │       ├── schemas/
 │       │   ├── __init__.py
 │       │   └── mappers.py
 │       └── main.py
 ├── tests/
-│   ├── integration/test_api.py
+│   ├── integration/
+│   │   ├── test_api.py
+│   │   ├── test_chroma_store.py
+│   │   ├── test_knowledge_api.py
+│   │   ├── test_mcp_api.py
+│   │   ├── test_mcp_service.py
+│   │   └── test_rag_service.py
 │   ├── unit/
 │   │   ├── test_catalog.py
+│   │   ├── test_chunking.py
 │   │   ├── test_config.py
 │   │   ├── test_errors.py
+│   │   ├── test_loaders.py
+│   │   ├── test_mcp_knowledge.py
+│   │   ├── test_mcp_research.py
+│   │   ├── test_prompts.py
 │   │   ├── test_registry.py
 │   │   └── test_service.py
-│   ├── live/test_openrouter_live.py
+│   ├── live/
+│   │   ├── test_embeddings_live.py
+│   │   └── test_openrouter_live.py
 │   ├── fakes.py
 │   └── conftest.py
 ├── docs/
 │   ├── architecture.md
-│   └── phase-1.md
+│   ├── phase-1.md
+│   ├── phase-2.md
+│   └── phase-3.md
+├── data/                       # local Chroma + embedding cache (gitignored)
 ├── .env.example
 ├── .gitattributes
 ├── .gitignore
@@ -369,37 +664,36 @@ agentops-ai/
 
 ## Tests
 
-The default suite uses mocks and makes **no real API calls**:
+The default suite uses mocks and fake embeddings, and makes **no real API calls or model downloads**:
 
-- Settings parsing and secret handling.
-- OpenRouter error classification and redaction.
-- Catalog parsing, caching, refresh, stale-cache fallback, and unknown models.
-- Role resolution and fallback chains.
-- Non-streaming usage/cost/model/latency capture.
-- Fallback on rate limits; no fallback on auth errors.
-- Streaming tokens, usage, pre-first-token fallback, and no post-token model switching.
-- Capability refusal for tools/structured output.
-- API health, readiness, info, models, chat, SSE, validation, rate-limit envelopes, request IDs, and 404 handling.
+- Phase 1: settings parsing and secret handling, OpenRouter error classification and redaction, catalog parsing/caching/refresh, role and fallback resolution, usage/cost capture, streaming behavior, capability refusal, and API envelopes/request IDs.
+- Phase 2: text normalization, chunk bounds/overlap/offsets, loader decoding and PDF handling, prompt budgeting and citation extraction, real Chroma persistence with fake embeddings, idempotent ingestion, source replacement, retrieval filters, grounded/no-evidence answers, document lifecycle, upload APIs, RAG-disabled behavior, and readiness.
+- Phase 3: research URL validation and private-host blocking, HTML extraction and truncation, knowledge server API-error mapping, real stdio MCP discovery, tool caching/refresh, real tool invocation and error propagation, disabled/unknown-tool behavior, catalog-gated bindability, MCP API responses, and configuration validation.
 
-### Live smoke test
+### Live smoke tests
 
-A real call is opt-in because it is billable:
+Real calls are opt-in because completions are billable and the first embedding run downloads a model:
 
 ```powershell
+# Real FastEmbed model download + normalized vectors (no OpenRouter key needed)
+$env:RUN_LIVE_TESTS = "1"
+.\.venv\Scripts\python.exe -m pytest -m live tests/live/test_embeddings_live.py
+
+# Real OpenRouter completion (billable, requires credentials)
 $env:RUN_LIVE_TESTS = "1"
 $env:OPENROUTER_API_KEY = "your-key"
 $env:OPENROUTER_MODEL = "<provider>/<model>"
-.\.venv\Scripts\python.exe -m pytest -m live
+.\.venv\Scripts\python.exe -m pytest -m live tests/live/test_openrouter_live.py
 ```
 
-In this environment, the public **model catalog** was verified live, but no real completion was run because no OpenRouter API key was present. The live completion test is therefore implemented but not executed here.
+In this environment, the public model catalog was verified live, and the real FastEmbed + Chroma ingestion/search/citation pipeline was smoke-tested end-to-end. No real OpenRouter completion was run because no `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` was present.
 
 ---
 
 ## Compatibility and dependency notes
 
 - **Python 3.12 is enforced** (`requires-python = ">=3.12,<3.13"`). The machine's default `python` is 3.13.7, so use `py -3.12` or `.venv\Scripts\python.exe`.
-- Installed core versions during Phase 1 verification:
+- Installed core versions during Phase 1/2 verification:
   - `langchain-openrouter 0.3.0`
   - `langchain-core 1.8.5`
   - `openrouter 1.3.235`
@@ -407,13 +701,22 @@ In this environment, the public **model catalog** was verified live, but no real
   - `starlette 1.10.0`
   - `pydantic 2.14.4`
   - `httpx 0.29.0`
+  - `chromadb 1.5.9`
+  - `fastembed 0.9.1`
+  - `pypdf 7.2.0`
+  - `numpy 2.5.5`
+  - `mcp 2.3.0`
 - `langchain-openrouter` is classified as **Beta** upstream. It is pinned exactly to `0.3.0` so future releases do not change behavior silently.
 - `langchain-openrouter 0.3.0` requires `langchain-core >= 1.8.3` and `openrouter >= 0.9.2`. Future LangGraph/Ragas integrations must be checked against this LangChain 1.x line before Phases 4 and 7.
 - OpenRouter's current Chat Completions API returns usage and cost automatically. The deprecated `usage`/`stream_options` request parameters are intentionally not sent.
-- The catalog's `pricing.overrides` field is a list, not a string map; the parser treats pricing as opaque because it is not used in Phase 1.
-- Windows does not support `uvloop`; standard asyncio/uvicorn is used. Later phases with Sentence Transformers/PyTorch and ChromaDB should be validated on this Windows host or run in Linux containers.
+- The catalog's `pricing.overrides` field is a list, not a string map; the parser treats pricing as opaque because it is not used.
+- Windows does not support `uvloop`; standard asyncio/uvicorn is used.
+- ChromaDB runs embedded (`PersistentClient`) with telemetry disabled and does not download an embedding model. FastEmbed provides local ONNX vectors, so no PyTorch or embeddings API key is required.
+- FastEmbed and Chroma were verified on this Windows host with the real `BAAI/bge-small-en-v1.5` model (384 dimensions) and a persistent collection.
+- `mcp 2.3.0` is pinned exactly. The bundled servers use `MCPServer` from `mcp.server.mcpserver`; the client launches them over stdio with `sys.executable`.
+- MCP discovery and calls start fresh subprocesses. Expect a few seconds of latency per operation on Windows; discovery results are cached but call results are not.
 - Later Redis vector search requires **Redis Stack** (`redis/redis-stack-server`), not a plain Redis image.
-- Langfuse v3, OpenTelemetry, Ragas, ChromaDB, and Sentence Transformers are deliberately **not installed yet** to avoid premature dependency conflicts. They will be added phase by phase with compatibility checks.
+- Langfuse, OpenTelemetry, Ragas, and Streamlit are deliberately **not installed yet** to avoid premature dependency conflicts. They will be added phase by phase with compatibility checks.
 
 ---
 
@@ -422,8 +725,8 @@ In this environment, the public **model catalog** was verified live, but no real
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Foundation, OpenRouter gateway, model registry, API, tests | **Implemented** |
-| 2 | Document ingestion, chunking, ChromaDB RAG, citations | Planned |
-| 3 | Knowledge and Research MCP servers, real MCP client | Planned |
+| 2 | Document ingestion, chunking, ChromaDB RAG, citations | **Implemented** |
+| 3 | Knowledge and Research MCP servers, real MCP client | **Implemented** |
 | 4 | LangGraph stateful agent with MCP tool orchestration | Planned |
 | 5 | Redis semantic cache with TTL, versioning, analytics | Planned |
 | 6 | Langfuse + OpenTelemetry traces and spans | Planned |
@@ -431,4 +734,4 @@ In this environment, the public **model catalog** was verified live, but no real
 | 8 | Streamlit multipage dashboard | Planned |
 | 9 | PostgreSQL/Alembic, Docker Compose, integration tests | Planned |
 
-See `docs/architecture.md` for the target system architecture and `docs/phase-1.md` for Phase 1 decisions and verification details.
+See `docs/architecture.md` for the target system architecture, `docs/phase-1.md` for Phase 1 decisions, `docs/phase-2.md` for the RAG implementation, and `docs/phase-3.md` for the MCP client and tool-server details.

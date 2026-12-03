@@ -9,7 +9,9 @@ from app.schemas import (
     FeatureFlags,
     InfoResponse,
     LLMInfo,
+    MCPInfo,
     ModelListResponse,
+    RAGInfo,
 )
 from app.schemas.mappers import model_list_response
 
@@ -18,6 +20,12 @@ router = APIRouter(tags=["system"])
 
 @router.get("/info", response_model=InfoResponse)
 async def info(settings: SettingsDep) -> InfoResponse:
+    mcp_servers: list[str] = []
+    if settings.mcp_enabled:
+        if settings.mcp_knowledge_enabled:
+            mcp_servers.append("knowledge")
+        if settings.mcp_research_enabled:
+            mcp_servers.append("research")
     return InfoResponse(
         app_name=settings.app_name,
         version=settings.app_version,
@@ -33,7 +41,25 @@ async def info(settings: SettingsDep) -> InfoResponse:
             base_url=settings.openrouter_base_url,
             catalog_validation=settings.openrouter_validate_models,
         ),
-        features=FeatureFlags(),
+        rag=RAGInfo(
+            enabled=settings.rag_enabled,
+            embedding_model=settings.embedding_model,
+            collection=settings.chroma_collection,
+            chunk_size=settings.rag_chunk_size,
+            chunk_overlap=settings.rag_chunk_overlap,
+            top_k=settings.rag_top_k,
+        ),
+        mcp=MCPInfo(
+            enabled=settings.mcp_enabled,
+            servers=mcp_servers,
+            knowledge_server=settings.mcp_knowledge_enabled,
+            research_server=settings.mcp_research_enabled,
+            tool_calling_model=settings.agent_model,
+        ),
+        features=FeatureFlags(
+            rag=settings.rag_enabled,
+            mcp=settings.mcp_enabled,
+        ),
     )
 
 

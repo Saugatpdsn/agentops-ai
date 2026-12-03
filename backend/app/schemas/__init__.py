@@ -131,6 +131,221 @@ class LLMInfo(BaseModel):
     catalog_validation: bool
 
 
+class DocumentChunkResponse(BaseModel):
+    chunk_id: str
+    chunk_index: int
+    text: str
+    char_start: int
+    char_end: int
+
+
+class DocumentSummaryResponse(BaseModel):
+    document_id: str
+    title: str
+    source: str
+    content_hash: str
+    chunk_count: int
+    created_at: str
+    mime_type: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class DocumentDetailResponse(DocumentSummaryResponse):
+    chunks: list[DocumentChunkResponse] = Field(default_factory=list)
+
+
+class DocumentListResponse(BaseModel):
+    documents: list[DocumentSummaryResponse]
+    count: int
+
+
+class IngestDocumentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=300)
+    content: str = Field(min_length=1, max_length=2_000_000)
+    source: str = Field(min_length=1, max_length=500)
+    metadata: dict[str, str | int | float | bool] = Field(default_factory=dict)
+
+
+class IngestDocumentResponse(BaseModel):
+    document_id: str
+    title: str
+    source: str
+    chunk_count: int
+    created: bool
+    replaced: bool
+    previous_document_id: str | None = None
+    content_hash: str
+    created_at: str
+    chunk_size: int
+    chunk_overlap: int
+    embedding_model: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class DeleteDocumentResponse(BaseModel):
+    document_id: str
+    deleted_chunks: int
+    deleted: bool
+
+
+class SearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=10_000)
+    top_k: int | None = Field(default=None, ge=1, le=100)
+    source: str | None = Field(default=None, max_length=500)
+    document_ids: list[str] = Field(default_factory=list, max_length=50)
+
+
+class SearchHitResponse(BaseModel):
+    chunk_id: str
+    document_id: str
+    title: str
+    source: str
+    chunk_index: int
+    text: str
+    score: float
+    char_start: int
+    char_end: int
+
+
+class SearchResponse(BaseModel):
+    query: str
+    results: list[SearchHitResponse]
+    count: int
+    top_k: int
+    embedding_model: str
+    latency_ms: float
+
+
+class CitationResponse(BaseModel):
+    marker: int
+    chunk_id: str
+    document_id: str
+    title: str
+    source: str
+    chunk_index: int
+    score: float
+    excerpt: str
+    char_start: int
+    char_end: int
+
+
+class RAGQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=10_000)
+    top_k: int | None = Field(default=None, ge=1, le=100)
+    source: str | None = Field(default=None, max_length=500)
+    document_ids: list[str] = Field(default_factory=list, max_length=50)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=50)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int | None = Field(default=None, ge=1, le=100_000)
+
+
+class RAGQueryResponse(BaseModel):
+    answer: str
+    grounded: bool
+    citations: list[CitationResponse]
+    retrieved_count: int
+    retrieval_latency_ms: float
+    total_latency_ms: float
+    metadata: LLMMetadataResponse | None = None
+    usage: TokenUsageResponse | None = None
+
+
+class KnowledgeStatsResponse(BaseModel):
+    enabled: bool
+    document_count: int
+    chunk_count: int
+    collection: str
+    chroma_path: str
+    embedding_model: str
+    embedding_dimension: int | None = None
+    chunk_size: int
+    chunk_overlap: int
+
+
+class RAGInfo(BaseModel):
+    enabled: bool
+    backend: str = "chromadb"
+    embedding_model: str
+    collection: str
+    chunk_size: int
+    chunk_overlap: int
+    top_k: int
+
+
+class MCPInfo(BaseModel):
+    enabled: bool
+    transport: Literal["stdio"] = "stdio"
+    servers: list[str] = Field(default_factory=list)
+    knowledge_server: bool = False
+    research_server: bool = False
+    tool_calling_model: str | None = None
+
+
+class MCPServerResponse(BaseModel):
+    name: str
+    description: str
+    transport: Literal["stdio"] = "stdio"
+    enabled: bool
+    connected: bool
+    tool_count: int = 0
+    error: str | None = None
+
+
+class MCPServerListResponse(BaseModel):
+    enabled: bool
+    servers: list[MCPServerResponse]
+    count: int
+
+
+class MCPToolResponse(BaseModel):
+    server: str
+    name: str
+    qualified_name: str
+    description: str | None = None
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    output_schema: dict[str, Any] | None = None
+    bindable: bool
+    tool_calling: bool | None = None
+    capability_source: str
+
+
+class MCPToolListResponse(BaseModel):
+    enabled: bool
+    tools: list[MCPToolResponse]
+    count: int
+    servers: list[MCPServerResponse]
+    agent_model: str | None = None
+    bindable: bool
+    tool_calling: bool | None = None
+    capability_source: str
+    capability_error: str | None = None
+    discovered_at: str
+
+
+class MCPToolCallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    server: str | None = Field(default=None, max_length=100)
+    tool: str = Field(min_length=1, max_length=200)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class MCPToolCallResponse(BaseModel):
+    server: str
+    tool: str
+    qualified_name: str
+    is_error: bool
+    text: str
+    structured: Any | None = None
+    latency_ms: float
+
+
 class FeatureFlags(BaseModel):
     rag: bool = False
     mcp: bool = False
@@ -148,4 +363,6 @@ class InfoResponse(BaseModel):
     environment: str
     api_prefix: str
     llm: LLMInfo
+    rag: RAGInfo
+    mcp: MCPInfo
     features: FeatureFlags

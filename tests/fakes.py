@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from typing import Any
 
 from app.core.errors import CatalogUnavailableError
@@ -15,6 +17,14 @@ from app.llm.types import (
     ModelRole,
     StreamEvent,
     TokenUsage,
+)
+from app.mcp.types import (
+    MCPBindability,
+    MCPServerConfig,
+    MCPServerStatus,
+    MCPToolDescriptor,
+    MCPToolList,
+    MCPToolResult,
 )
 
 
@@ -43,6 +53,41 @@ class FakeMessage:
 
 class FakeChunk(FakeMessage):
     pass
+
+
+class FakeEmbeddings:
+    """Deterministic hashing embeddings for offline tests."""
+
+    model_name = "test/hash-64"
+    dimension = 64
+
+    def __init__(self) -> None:
+        self.document_calls = 0
+        self.query_calls = 0
+        self.closed = False
+
+    def _embed(self, text: str) -> list[float]:
+        vector = [0.0] * self.dimension
+        for token in re.findall(r"[a-z0-9]+", text.lower()):
+            digest = hashlib.sha256(token.encode("utf-8")).digest()
+            bucket = int.from_bytes(digest[:4], "big") % self.dimension
+            vector[bucket] += 1.0
+        norm = sum(value * value for value in vector) ** 0.5
+        if norm == 0:
+            vector[0] = 1.0
+            return vector
+        return [value / norm for value in vector]
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.document_calls += 1
+        return [self._embed(text) for text in texts]
+
+    async def embed_query(self, text: str) -> list[float]:
+        self.query_calls += 1
+        return self._embed(text)
+
+    async def aclose(self) -> None:
+        self.closed = True
 
 
 class ProviderFailure(Exception):
@@ -209,8 +254,13 @@ class FakeLLMService:
     def assert_ready(self, role: ModelRole) -> None:
         self.ready_role = role
 
-    async def chat(self, **kwargs: Any) -> LLMResult:
-        self.chat_kwargs = kwargs
+    async def chat(
+        self,
+        role: ModelRole | None = None,
+        message: str | None = None,
+        **kwargs: Any,
+    ) -> LLMResult:
+        self.chat_kwargs = {"role": role, "message": message, **kwargs}
         if self.error is not None:
             raise self.error
         return self.result
@@ -257,3 +307,132 @@ class FakeRegistry:
     async def describe_models(self, *, refresh: bool = False) -> ModelListDescription:
         self.refresh_seen = refresh
         return self.description
+
+
+def make_tool_listing() -> MCPToolList:
+    return MCPToolList(
+        tools=[
+            MCPToolDescriptor(
+                server="knowledge",
+                name="search_documents",
+                qualified_name="knowledge.search_documents",
+                description="Semantically search ingested documents.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+            ),
+            MCPToolDescriptor(
+                server="research",
+                name="fetch_url",
+                qualified_name="research.fetch_url",
+                description="Fetch a public URL.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"url": {"type": "string"}},
+                    "required": ["url"],
+                },
+            ),
+        ],
+        servers=[
+            MCPServerStatus(
+                name="knowledge",
+                description="Local knowledge-base search and document lookup",
+                enabled=True,
+                connected=True,
+                tool_count=1,
+            ),
+            MCPServerStatus(
+                name="research",
+                description="External URL retrieval with source attribution",
+                enabled=True,
+                connected=True,
+                tool_count=1,
+            ),
+        ],
+        discovered_at="2026-01-01T00:00:00+00:00",
+    )
+
+
+def make_bindability(
+    *,
+    bindable: bool = True,
+    tool_calling: bool | None = True,
+    source: str = "catalog",
+    error: str | None = None,
+) -> MCPBindability:
+    return MCPBindability(
+        agent_model="test/primary",
+        tool_calling=tool_calling,
+        capability_source=source,
+        bindable=bindable,
+        error=error,
+    )
+
+
+class FakeMCPService:
+    """Duck-typed stand-in for ``MCPClientService``."""
+
+    def __init__(
+        self,
+        *,
+        listing: MCPToolList | None = None,
+        bindability: MCPBindability | None = None,
+        result: MCPToolResult | None = None,
+        error: BaseException | None = None,
+        enabled: bool = True,
+        servers: list[MCPServerConfig] | None = None,
+    ) -> None:
+        self.listing = listing or make_tool_listing()
+        self.bindability_result = bindability or make_bindability()
+        self.result = result or MCPToolResult(
+            server="research",
+            tool="fetch_url",
+            qualified_name="research.fetch_url",
+            is_error=False,
+            text="fetched",
+            structured=None,
+            latency_ms=1.5,
+        )
+        self.error = error
+        self._enabled = enabled
+        self._servers = servers or [
+            MCPServerConfig(name="knowledge", description="Knowledge", command="python"),
+            MCPServerConfig(name="research", description="Research", command="python"),
+        ]
+        self.list_calls = 0
+        self.refresh_seen: bool | None = None
+        self.call_kwargs: dict[str, Any] | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def servers(self) -> list[MCPServerConfig]:
+        return list(self._servers)
+
+    async def list_tools(self, *, refresh: bool = False) -> MCPToolList:
+        self.list_calls += 1
+        self.refresh_seen = refresh
+        if self.error is not None:
+            raise self.error
+        return self.listing
+
+    async def bindability(self) -> MCPBindability:
+        if self.error is not None:
+            raise self.error
+        return self.bindability_result
+
+    async def call_tool(
+        self,
+        tool: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        server: str | None = None,
+    ) -> MCPToolResult:
+        self.call_kwargs = {"tool": tool, "arguments": arguments, "server": server}
+        if self.error is not None:
+            raise self.error
+        return self.result
