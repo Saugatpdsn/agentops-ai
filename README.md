@@ -875,7 +875,7 @@ In this environment, the public model catalog was verified live, and the real Fa
 - FastEmbed and Chroma were verified on this Windows host with the real `BAAI/bge-small-en-v1.5` model (384 dimensions) and a persistent collection.
 - `mcp 2.3.0` is pinned exactly. The bundled servers use `MCPServer` from `mcp.server.mcpserver`; the client launches them over stdio with `sys.executable`.
 - MCP discovery and calls start fresh subprocesses. Expect a few seconds of latency per operation on Windows; discovery results are cached but call results are not.
-- Later Redis vector search requires **Redis Stack** (`redis/redis-stack-server`), not a plain Redis image.
+- The semantic cache requires **Redis Stack** (`redis/redis-stack-server`), not a plain Redis image, because it uses RediSearch vector search.
 - Langfuse, OpenTelemetry, Ragas, and Streamlit are deliberately **not installed yet** to avoid premature dependency conflicts. They will be added phase by phase with compatibility checks.
 
 ---
@@ -888,10 +888,10 @@ In this environment, the public model catalog was verified live, and the real Fa
 | 2 | Document ingestion, chunking, ChromaDB RAG, citations | **Implemented** |
 | 3 | Knowledge and Research MCP servers, real MCP client | **Implemented** |
 | 4 | LangGraph stateful agent with MCP tool orchestration | **Implemented** |
-| 5 | Redis semantic cache with TTL, versioning, analytics | Planned |
+| 5 | Redis semantic cache with TTL, versioning, analytics | **Implemented** |
 | 6 | Langfuse + OpenTelemetry traces and spans | Planned |
 | 7 | Ragas + custom evaluations, datasets, regressions | Planned |
 | 8 | Streamlit multipage dashboard | Planned |
 | 9 | PostgreSQL/Alembic, Docker Compose, integration tests | Planned |
 
-See `docs/architecture.md` for the target system architecture, `docs/phase-1.md` for Phase 1 decisions, `docs/phase-2.md` for the RAG implementation, `docs/phase-3.md` for the MCP client and tool-server details, and `docs/phase-4.md` for the LangGraph agent.
+See `docs/architecture.md` for the target system architecture, `docs/phase-1.md` for Phase 1 decisions, `docs/phase-2.md` for the RAG implementation, `docs/phase-3.md` for the MCP client and tool-server details, `docs/phase-4.md` for the LangGraph agent, and `docs/phase-5.md` for the Redis semantic cache.

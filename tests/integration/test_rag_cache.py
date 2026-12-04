@@ -155,6 +155,34 @@ async def test_cache_disabled_leaves_answers_uncached(tmp_path) -> None:
         await service.aclose()
 
 
+async def test_invalid_cached_payload_is_ignored(tmp_path) -> None:
+    service, llm, cache_store = _service(tmp_path)
+    try:
+        await service.ingest(
+            title="Refunds",
+            content="Refund policy: return items within 30 days.",
+            source="refunds.md",
+        )
+        first = await service.answer("What is the refund policy?")
+        assert first.cache is not None and first.cache.reason == "miss"
+
+        key = next(iter(cache_store.records))
+        cache_store.records[key]["payload"] = {
+            "answer": "stale",
+            "citations": "not-a-list",
+        }
+
+        second = await service.answer("What is the refund policy?")
+
+        assert second.cache is not None
+        assert second.cache.reason == "invalid_payload"
+        assert second.llm is not None
+        assert llm.chat_calls == 2
+        assert second.answer != "stale"
+    finally:
+        await service.aclose()
+
+
 async def test_no_evidence_answers_are_not_cached(tmp_path) -> None:
     service, llm, cache_store = _service(tmp_path)
     try:

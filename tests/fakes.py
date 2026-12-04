@@ -233,6 +233,8 @@ class FakeVectorCacheStore:
         )
 
     async def clear(self) -> int:
+        if self.fail:
+            raise RuntimeError("redis unavailable")
         deleted = len(self.records)
         self.records.clear()
         self.hits = 0

@@ -27,7 +27,7 @@ AgentOps AI is a knowledge assistant that answers questions over ingested docume
 │ LangGraph│ │ RAG pipeline  │ │ Redis semantic     │
 │ agent    │ │ ChromaDB      │ │ cache              │
 │ Phase 4  │ │ Phase 2       │ │ Phase 5            │
-│ (impl.)  │ │ (implemented) │ │                    │
+│ (impl.)  │ │ (implemented) │ │ (implemented)      │
 └───┬──────┘ └───────┬───────┘ └────────────────────┘
     │                │
     │        ┌───────▼────────┐
@@ -225,6 +225,30 @@ AgentRunResponse                 answer, trace, tool calls, usage, latency
 
 The agent never calls MCP or a provider SDK directly. Tool binding is capability-gated, tool errors become observations, and the step limit is enforced before another model turn.
 
+### Phase 5 semantic cache
+
+```text
+Client
+  │ POST /api/v1/rag/query
+  ▼
+RAGService.answer()
+  ├─ search()                    embed query, Chroma cosine top-k
+  ├─ no hits?                    deterministic no-evidence answer, no cache
+  ├─ history present?            bypass cache, answer conversationally
+  ├─ SemanticCacheService.lookup()
+  │    ├─ embed question         local FastEmbed (reused on miss)
+  │    ├─ FT.SEARCH KNN 1        filter: model, prompt, context, params
+  │    ├─ similarity >= threshold? -> cached answer, no LLM call
+  │    └─ Redis failure?         fail open and continue uncached
+  ├─ OpenRouterLLMService.chat(ModelRole.ANSWER)
+  ├─ build_citations()           only markers the answer actually used
+  └─ SemanticCacheService.store() payload + vector + TTL, best effort
+  ▼
+RAGQueryResponse                 answer, citations, cache metadata
+```
+
+Cache keys combine the question embedding with the answer model, prompt version, retrieved-context hash, and generation parameters. A different document set, prompt, model, temperature, or token limit is a different key, so stale or mismatched answers are unreachable rather than merely unlikely. Entries expire by TTL, and `POST /api/v1/cache/clear` removes them immediately.
+
 ---
 
 ## 4. LLM gateway design
@@ -290,7 +314,7 @@ OpenRouter returns usage and cost automatically. Phase 1 deliberately does not s
 | Endpoint | Notes |
 |---|---|
 | `GET /health` | Liveness; always returns version, environment, request ID. |
-| `GET /health/ready` | 503 until key and primary model are configured; when RAG is enabled, checks the Chroma collection too. |
+| `GET /health/ready` | 503 until key and primary model are configured; when RAG is enabled, checks the Chroma collection too; when the cache is enabled, checks Redis. |
 | `GET /api/v1/info` | Sanitized configuration and feature flags. |
 | `GET /api/v1/models` | Role models, catalog status, verified capabilities. |
 | `POST /api/v1/chat` | JSON response. |
@@ -304,6 +328,8 @@ OpenRouter returns usage and cost automatically. Phase 1 deliberately does not s
 | `GET /api/v1/knowledge/stats` | Index counts and configuration. |
 | `POST /api/v1/rag/query` | Grounded answer with citations. |
 | `POST /api/v1/agent/run` | Bounded LangGraph agent with optional MCP tools. |
+| `GET /api/v1/cache/stats` | Cache configuration, availability, counters, entries, and hit rate. |
+| `POST /api/v1/cache/clear` | Delete all cache entries and reset counters. |
 
 Errors share one envelope:
 
@@ -378,12 +404,16 @@ A raw ASGI middleware assigns a request ID, stores it in a context variable, and
 - Tool loops are bounded by `AGENT_MAX_STEPS`; exhausted runs synthesize an answer from observations.
 - Tool errors are observations, not crashes. Missing tools or disabled MCP fall back to a direct answer.
 
-### Phase 5 — Semantic cache
+### Phase 5 — Semantic cache (implemented)
 
-- Cache key includes embedding, model, prompt version, and retrieval context hash.
-- Redis Stack provides vector similarity search.
-- TTL and versioning prevent stale answers after document or prompt changes.
-- Cache hits and misses are recorded for analytics.
+- Redis Stack (RediSearch) stores one hash per answer plus a stats hash; plain Redis is not sufficient.
+- The key includes the question embedding, answer model, prompt version, retrieved-context hash, and generation parameters.
+- The prompt version is derived from the grounded prompt text unless `SEMANTIC_CACHE_PROMPT_VERSION` overrides it, so prompt edits invalidate old entries.
+- Cache lookup happens after retrieval, so the retrieved context is part of the key; no-evidence answers and conversational requests with history bypass the cache.
+- Entries expire by TTL. Cache hits do not call the model and report `cache.hit=true`, similarity, and age.
+- Redis failures fail open: RAG answers continue uncached. `/health/ready` reports the cache only when it is enabled.
+- Hits, misses, stores, errors, entries, and hit rate are exposed through `/api/v1/cache/stats`.
+- Cache state is per-index; `POST /api/v1/cache/clear` removes entries and resets counters.
 
 ### Phase 6 — Observability
 

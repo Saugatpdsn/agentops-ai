@@ -7,7 +7,7 @@ from tests.fakes import FakeEmbeddings, FakeVectorCacheStore
 
 from app.cache.service import SemanticCacheService
 from app.core.config import Settings
-from app.core.errors import CacheDisabledError
+from app.core.errors import CacheDisabledError, CacheUnavailableError
 
 
 def _settings(**overrides) -> Settings:
@@ -244,6 +244,14 @@ async def test_stats_and_clear() -> None:
     cleared = await service.stats()
     assert cleared.hits == 0
     assert cleared.entries == 0
+
+
+async def test_clear_raises_when_redis_is_unavailable() -> None:
+    store = FakeVectorCacheStore(fail=True)
+    service, _, _ = _service(store=store)
+
+    with pytest.raises(CacheUnavailableError):
+        await service.clear()
 
 
 async def test_prompt_version_is_derived_when_not_configured() -> None:
