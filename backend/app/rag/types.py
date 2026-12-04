@@ -83,6 +83,16 @@ class Citation:
 
 
 @dataclass(frozen=True)
+class CacheInfo:
+    """Whether a semantic-cache lookup was used for an answer."""
+
+    hit: bool
+    reason: str
+    similarity: float | None = None
+    age_seconds: float | None = None
+
+
+@dataclass(frozen=True)
 class RAGAnswer:
     """A grounded answer, its citations, and retrieval/LLM metadata."""
 
@@ -93,6 +103,7 @@ class RAGAnswer:
     retrieval_latency_ms: float
     total_latency_ms: float
     llm: LLMResult | None = None
+    cache: CacheInfo | None = None
 
 
 @dataclass(frozen=True)

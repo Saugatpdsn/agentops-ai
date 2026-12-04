@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.agent.types import AgentRunResult, AgentToolExecution, AgentTraceEvent
+from app.cache.types import CacheStats
 from app.core.config import Settings
 from app.llm.types import (
     LLMResult,
@@ -17,6 +19,7 @@ from app.mcp.types import (
     MCPToolResult,
 )
 from app.rag.types import (
+    CacheInfo,
     Chunk,
     Citation,
     DocumentRecord,
@@ -27,6 +30,11 @@ from app.rag.types import (
     StoreStats,
 )
 from app.schemas import (
+    AgentRunResponse,
+    AgentToolExecutionResponse,
+    AgentTraceEventResponse,
+    CacheInfoResponse,
+    CacheStatsResponse,
     CatalogStatusResponse,
     ChatResponse,
     CitationResponse,
@@ -202,6 +210,33 @@ def citation_response(citation: Citation) -> CitationResponse:
     )
 
 
+def cache_info_response(info: CacheInfo) -> CacheInfoResponse:
+    return CacheInfoResponse(
+        hit=info.hit,
+        reason=info.reason,
+        similarity=info.similarity,
+        age_seconds=info.age_seconds,
+    )
+
+
+def cache_stats_response(stats: CacheStats) -> CacheStatsResponse:
+    return CacheStatsResponse(
+        enabled=stats.enabled,
+        available=stats.available,
+        backend=stats.backend,
+        index=stats.index,
+        ttl_seconds=stats.ttl_seconds,
+        similarity_threshold=stats.similarity_threshold,
+        prompt_version=stats.prompt_version,
+        hits=stats.hits,
+        misses=stats.misses,
+        stores=stats.stores,
+        errors=stats.errors,
+        entries=stats.entries,
+        hit_rate=stats.hit_rate,
+    )
+
+
 def rag_query_response(answer: RAGAnswer) -> RAGQueryResponse:
     llm = answer.llm
     return RAGQueryResponse(
@@ -211,6 +246,7 @@ def rag_query_response(answer: RAGAnswer) -> RAGQueryResponse:
         retrieved_count=answer.retrieved_count,
         retrieval_latency_ms=answer.retrieval_latency_ms,
         total_latency_ms=answer.total_latency_ms,
+        cache=cache_info_response(answer.cache) if answer.cache is not None else None,
         metadata=(
             LLMMetadataResponse(
                 requested_model=llm.requested_model,
@@ -239,6 +275,67 @@ def rag_query_response(answer: RAGAnswer) -> RAGQueryResponse:
             if llm is not None
             else None
         ),
+    )
+
+
+def agent_tool_execution_response(
+    execution: AgentToolExecution,
+) -> AgentToolExecutionResponse:
+    return AgentToolExecutionResponse(
+        step=execution.step,
+        tool=execution.tool,
+        arguments=execution.arguments,
+        is_error=execution.is_error,
+        text=execution.text,
+        latency_ms=execution.latency_ms,
+    )
+
+
+def agent_trace_event_response(event: AgentTraceEvent) -> AgentTraceEventResponse:
+    return AgentTraceEventResponse(
+        type=event.type,
+        name=event.name,
+        detail=event.detail,
+        latency_ms=event.latency_ms,
+    )
+
+
+def agent_run_response(result: AgentRunResult) -> AgentRunResponse:
+    llm = result.llm
+    return AgentRunResponse(
+        answer=result.answer,
+        stopped_reason=result.stopped_reason,
+        steps=result.steps,
+        tool_calls=[
+            agent_tool_execution_response(execution) for execution in result.tool_calls
+        ],
+        trace=[agent_trace_event_response(event) for event in result.trace],
+        metadata=(
+            LLMMetadataResponse(
+                requested_model=llm.requested_model,
+                model=llm.model,
+                provider=llm.provider,
+                role=llm.role.value,
+                latency_ms=llm.latency_ms,
+                finish_reason=llm.finish_reason,
+                fallback_used=llm.fallback_used,
+                fallback_reason=llm.fallback_reason,
+                generation_id=llm.generation_id,
+                request_id=llm.request_id,
+            )
+            if llm is not None
+            else None
+        ),
+        usage=TokenUsageResponse(
+            input_tokens=result.usage.input_tokens,
+            output_tokens=result.usage.output_tokens,
+            total_tokens=result.usage.total_tokens,
+            cached_tokens=result.usage.cached_tokens,
+            cost_credits=result.usage.cost_credits,
+            cost_source=result.usage.cost_source,
+        ),
+        model_calls=result.model_calls,
+        total_latency_ms=result.total_latency_ms,
     )
 
 

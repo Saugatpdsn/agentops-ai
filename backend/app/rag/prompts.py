@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterable
 
@@ -29,6 +30,19 @@ Rules:
 """
 
 _CITATION_PATTERN = re.compile(r"\[(\d{1,3})\]")
+
+
+def rag_prompt_version() -> str:
+    """Return a stable version tied to the grounded prompt text.
+
+    Editing the system prompt or no-evidence answer changes the version, which
+    makes cached answers from older prompts unreachable without a manual flush.
+    """
+
+    digest = hashlib.sha256(
+        f"{RAG_PROMPT_VERSION}\0{SYSTEM_PROMPT}\0{NO_EVIDENCE_ANSWER}".encode()
+    ).hexdigest()[:12]
+    return f"rag-{RAG_PROMPT_VERSION}-{digest}"
 
 
 def build_grounded_prompt(

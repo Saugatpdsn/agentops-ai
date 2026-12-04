@@ -122,6 +122,25 @@ class StructuredResult:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """A tool call requested by an agent-model response."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ToolTurnResult:
+    """One agent-model turn, including any requested tool calls."""
+
+    text: str
+    tool_calls: list[ToolCall]
+    llm: LLMResult
+    message: Any
+
+
+@dataclass(frozen=True)
 class StreamEvent:
     """One event in a streaming LLM response."""
 

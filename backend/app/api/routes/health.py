@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Response
 
-from app.api.deps import RAGServiceDep, SettingsDep
+from app.api.deps import CacheServiceDep, RAGServiceDep, SettingsDep
 from app.core.context import get_request_id
 from app.schemas import HealthResponse, ReadinessCheck, ReadinessResponse
 
@@ -26,6 +26,7 @@ async def health(settings: SettingsDep) -> HealthResponse:
 async def readiness(
     settings: SettingsDep,
     rag_service: RAGServiceDep,
+    cache_service: CacheServiceDep,
     response: Response,
 ) -> ReadinessResponse:
     checks = [
@@ -47,6 +48,15 @@ async def readiness(
                 name="knowledge_base",
                 ok=rag_ok,
                 detail=rag_detail,
+            )
+        )
+    if settings.semantic_cache_enabled:
+        cache_ok, cache_detail = await cache_service.health()
+        checks.append(
+            ReadinessCheck(
+                name="semantic_cache",
+                ok=cache_ok,
+                detail=cache_detail,
             )
         )
     ready = all(check.ok for check in checks)

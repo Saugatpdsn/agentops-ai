@@ -89,6 +89,20 @@ class Settings(BaseSettings):
     mcp_research_max_chars: int = Field(default=20_000, ge=1000, le=200_000)
     mcp_research_user_agent: str = "AgentOpsAI/0.1 (+local research tool)"
 
+    # LangGraph agent (Phase 4)
+    agent_enabled: bool = True
+    agent_max_steps: int = Field(default=4, ge=1, le=12)
+
+    # Semantic cache (Phase 5)
+    semantic_cache_enabled: bool = False
+    redis_url: str = "redis://localhost:6379/0"
+    semantic_cache_index: str = "agentops_semantic_cache"
+    semantic_cache_key_prefix: str = "agentops:cache"
+    semantic_cache_ttl_seconds: int = Field(default=86_400, ge=60, le=2_592_000)
+    semantic_cache_similarity_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
+    semantic_cache_timeout_seconds: float = Field(default=1.5, gt=0, le=30)
+    semantic_cache_prompt_version: str | None = None
+
     @field_validator("log_level")
     @classmethod
     def _validate_log_level(cls, value: str) -> str:
@@ -166,6 +180,45 @@ class Settings(BaseSettings):
                 "underscores, or hyphens, and must start and end with a letter or digit"
             )
         return name
+
+    @field_validator("redis_url")
+    @classmethod
+    def _validate_redis_url(cls, value: str) -> str:
+        url = value.strip()
+        parsed = urlparse(url)
+        if parsed.scheme not in {"redis", "rediss"} or not parsed.netloc:
+            raise ValueError("REDIS_URL must be an absolute redis:// or rediss:// URL")
+        return url
+
+    @field_validator("semantic_cache_index")
+    @classmethod
+    def _validate_cache_index(cls, value: str) -> str:
+        name = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
+            raise ValueError(
+                "SEMANTIC_CACHE_INDEX must be 1-64 characters using letters, digits, "
+                "underscores, or hyphens, and must start with a letter or digit"
+            )
+        return name
+
+    @field_validator("semantic_cache_key_prefix")
+    @classmethod
+    def _validate_cache_prefix(cls, value: str) -> str:
+        prefix = value.strip().rstrip(":")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:_-]{0,127}", prefix):
+            raise ValueError(
+                "SEMANTIC_CACHE_KEY_PREFIX must be 1-128 characters using letters, "
+                "digits, colons, underscores, or hyphens"
+            )
+        return prefix
+
+    @field_validator("semantic_cache_prompt_version", mode="before")
+    @classmethod
+    def _empty_prompt_version_to_none(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
 
     @model_validator(mode="after")
     def _validate_rag_limits(self) -> Settings:

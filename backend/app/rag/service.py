@@ -12,6 +12,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
+from app.cache.service import SemanticCacheService
+from app.cache.types import CacheLookup
 from app.core.config import Settings
 from app.core.errors import (
     DocumentNotFoundError,
@@ -33,10 +35,13 @@ from app.rag.prompts import (
 )
 from app.rag.store import ChromaChunkStore
 from app.rag.types import (
+    CacheInfo,
     Chunk,
+    Citation,
     DocumentRecord,
     IngestResult,
     RAGAnswer,
+    SearchHit,
     SearchResult,
     StoreStats,
 )
@@ -53,11 +58,13 @@ class RAGService:
         store: ChromaChunkStore,
         embeddings: EmbeddingProvider,
         llm_service: OpenRouterLLMService,
+        cache: SemanticCacheService | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._embeddings = embeddings
         self._llm = llm_service
+        self._cache = cache
         self._ingest_lock = asyncio.Lock()
 
     @property
@@ -285,19 +292,58 @@ class RAGService:
             search_result.hits,
             max_context_chars=self._settings.rag_max_context_chars,
         )
+        effective_temperature = (
+            self._settings.openrouter_default_temperature
+            if temperature is None
+            else temperature
+        )
+        effective_max_tokens = (
+            self._settings.rag_answer_max_tokens if max_tokens is None else max_tokens
+        )
+        context_hash = _context_hash(used)
+        params_hash = _params_hash(effective_temperature, effective_max_tokens)
+
+        cache_lookup: CacheLookup | None = None
+        cache_info: CacheInfo | None = None
+        if self._cache is not None:
+            if history:
+                cache_info = CacheInfo(hit=False, reason="bypassed_history")
+            else:
+                cache_lookup = await self._cache.lookup(
+                    "rag",
+                    question,
+                    context_hash=context_hash,
+                    params_hash=params_hash,
+                )
+                if cache_lookup.hit and cache_lookup.record is not None:
+                    cached = _answer_from_cache(cache_lookup, search_result, started)
+                    if cached is not None:
+                        logger.info(
+                            "rag_answer_cache_hit",
+                            extra={
+                                "similarity": round(cache_lookup.similarity or 0.0, 4),
+                                "retrieved": len(search_result.hits),
+                                "latency_ms": cached.total_latency_ms,
+                            },
+                        )
+                        return cached
+                cache_info = CacheInfo(
+                    hit=False,
+                    reason=(
+                        "invalid_payload"
+                        if cache_lookup.hit
+                        else cache_lookup.reason
+                    ),
+                    similarity=cache_lookup.similarity,
+                )
+
         llm_result = await self._llm.chat(
             ModelRole.ANSWER,
             prompt,
             system=SYSTEM_PROMPT,
             history=history,
-            temperature=(
-                self._settings.openrouter_default_temperature
-                if temperature is None
-                else temperature
-            ),
-            max_tokens=(
-                self._settings.rag_answer_max_tokens if max_tokens is None else max_tokens
-            ),
+            temperature=effective_temperature,
+            max_tokens=effective_max_tokens,
         )
         citations = build_citations(
             llm_result.text,
@@ -305,6 +351,25 @@ class RAGService:
             excerpt_chars=self._settings.rag_citation_excerpt_chars,
         )
         total_ms = round((time.perf_counter() - started) * 1000, 2)
+        answer = RAGAnswer(
+            answer=llm_result.text,
+            citations=citations,
+            retrieved_count=len(search_result.hits),
+            grounded=bool(citations),
+            retrieval_latency_ms=search_result.latency_ms,
+            total_latency_ms=total_ms,
+            llm=llm_result,
+            cache=cache_info,
+        )
+        if self._cache is not None and not history:
+            await self._cache.store(
+                "rag",
+                question,
+                context_hash=context_hash,
+                params_hash=params_hash,
+                payload=_cache_payload(answer),
+                vector=cache_lookup.vector if cache_lookup is not None else None,
+            )
         logger.info(
             "rag_answer_completed",
             extra={
@@ -316,17 +381,10 @@ class RAGService:
                 "total_tokens": llm_result.usage.total_tokens,
                 "cost_credits": llm_result.usage.cost_credits,
                 "latency_ms": total_ms,
+                "cache_reason": cache_info.reason if cache_info else "disabled",
             },
         )
-        return RAGAnswer(
-            answer=llm_result.text,
-            citations=citations,
-            retrieved_count=len(search_result.hits),
-            grounded=bool(citations),
-            retrieval_latency_ms=search_result.latency_ms,
-            total_latency_ms=total_ms,
-            llm=llm_result,
-        )
+        return answer
 
     async def list_documents(self) -> list[DocumentRecord]:
         self.assert_enabled()
@@ -378,6 +436,119 @@ class RAGService:
     async def aclose(self) -> None:
         await self._store.aclose()
         await self._embeddings.aclose()
+
+
+def _context_hash(used: list[tuple[int, SearchHit]]) -> str:
+    parts = [
+        f"{marker}:{hit.chunk.chunk_id}:{hit.chunk.content_hash}"
+        for marker, hit in used
+    ]
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def _params_hash(temperature: float, max_tokens: int | None) -> str:
+    return hashlib.sha256(f"{temperature}\0{max_tokens}".encode()).hexdigest()[:16]
+
+
+def _citation_payload(citation: Citation) -> dict[str, Any]:
+    chunk = citation.chunk
+    return {
+        "marker": citation.marker,
+        "score": citation.score,
+        "excerpt": citation.excerpt,
+        "chunk_id": chunk.chunk_id,
+        "document_id": chunk.document_id,
+        "title": chunk.title,
+        "source": chunk.source,
+        "chunk_index": chunk.index,
+        "char_start": chunk.char_start,
+        "char_end": chunk.char_end,
+        "content_hash": chunk.content_hash,
+        "text": chunk.text,
+        "created_at": chunk.created_at,
+        "mime_type": chunk.mime_type,
+        "metadata": chunk.metadata,
+    }
+
+
+def _cache_payload(answer: RAGAnswer) -> dict[str, Any]:
+    llm = answer.llm
+    return {
+        "answer": answer.answer,
+        "grounded": answer.grounded,
+        "retrieved_count": answer.retrieved_count,
+        "citations": [_citation_payload(citation) for citation in answer.citations],
+        "model": llm.model if llm is not None else None,
+        "requested_model": llm.requested_model if llm is not None else None,
+        "generated_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def _answer_from_cache(
+    lookup: CacheLookup,
+    search_result: SearchResult,
+    started: float,
+) -> RAGAnswer | None:
+    record = lookup.record
+    if record is None:
+        return None
+    try:
+        payload = record.payload
+        citations: list[Citation] = []
+        raw_citations = payload.get("citations", [])
+        if not isinstance(raw_citations, list):
+            raise ValueError("citations must be a list")
+        for item in raw_citations:
+            if not isinstance(item, dict):
+                raise ValueError("citation must be an object")
+            metadata = item.get("metadata")
+            citations.append(
+                Citation(
+                    marker=int(item["marker"]),
+                    chunk=Chunk(
+                        chunk_id=str(item["chunk_id"]),
+                        document_id=str(item["document_id"]),
+                        title=str(item["title"]),
+                        source=str(item["source"]),
+                        text=str(item.get("text", "")),
+                        index=int(item.get("chunk_index", 0)),
+                        char_start=int(item.get("char_start", 0)),
+                        char_end=int(item.get("char_end", 0)),
+                        content_hash=str(item.get("content_hash", "")),
+                        created_at=str(item.get("created_at", "")),
+                        mime_type=item.get("mime_type"),
+                        metadata=metadata if isinstance(metadata, dict) else {},
+                    ),
+                    score=float(item["score"]),
+                    excerpt=str(item["excerpt"]),
+                )
+            )
+        age_seconds = (
+            max(0.0, time.time() - record.created_at)
+            if record.created_at > 0
+            else None
+        )
+        return RAGAnswer(
+            answer=str(payload["answer"]),
+            citations=citations,
+            retrieved_count=int(payload.get("retrieved_count", len(search_result.hits))),
+            grounded=bool(payload.get("grounded", bool(citations))),
+            retrieval_latency_ms=search_result.latency_ms,
+            total_latency_ms=round((time.perf_counter() - started) * 1000, 2),
+            llm=None,
+            cache=CacheInfo(
+                hit=True,
+                reason="hit",
+                similarity=lookup.similarity,
+                age_seconds=age_seconds,
+            ),
+        )
+    except (KeyError, TypeError, ValueError):
+        logger.warning(
+            "semantic_cache_payload_invalid",
+            extra={"key": record.key},
+        )
+        return None
 
 
 def _document_id(source: str, digest: str) -> str:

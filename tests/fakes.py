@@ -6,6 +6,9 @@ import hashlib
 import re
 from typing import Any
 
+from langchain_core.messages import AIMessage
+
+from app.cache.types import CacheRecord, CacheStoreStats
 from app.core.errors import CatalogUnavailableError
 from app.llm.catalog import CatalogModel
 from app.llm.types import (
@@ -17,6 +20,8 @@ from app.llm.types import (
     ModelRole,
     StreamEvent,
     TokenUsage,
+    ToolCall,
+    ToolTurnResult,
 )
 from app.mcp.types import (
     MCPBindability,
@@ -90,6 +95,161 @@ class FakeEmbeddings:
         self.closed = True
 
 
+def _cosine(left: list[float], right: list[float]) -> float:
+    if len(left) != len(right):
+        return -1.0
+    dot = sum(a * b for a, b in zip(left, right, strict=False))
+    left_norm = sum(a * a for a in left) ** 0.5
+    right_norm = sum(b * b for b in right) ** 0.5
+    if left_norm == 0 or right_norm == 0:
+        return 0.0
+    return dot / (left_norm * right_norm)
+
+
+class FakeVectorCacheStore:
+    """In-memory vector store used to test cache policy without Redis."""
+
+    def __init__(
+        self,
+        *,
+        similarity_override: float | None = None,
+        fail: bool = False,
+    ) -> None:
+        self.records: dict[str, dict[str, Any]] = {}
+        self.similarity_override = similarity_override
+        self.fail = fail
+        self.hits = 0
+        self.misses = 0
+        self.stores = 0
+        self.errors = 0
+        self.search_calls = 0
+        self.last_search: dict[str, Any] | None = None
+        self.index_name = "fake_cache_index"
+        self.dimension: int | None = None
+        self.closed = False
+
+    async def ensure_index(self, dimension: int) -> None:
+        self.dimension = dimension
+
+    async def search(
+        self,
+        vector: list[float],
+        *,
+        namespace: str,
+        model: str,
+        prompt_version: str,
+        context_hash: str,
+        params_hash: str,
+    ) -> CacheRecord | None:
+        self.search_calls += 1
+        self.last_search = {
+            "namespace": namespace,
+            "model": model,
+            "prompt_version": prompt_version,
+            "context_hash": context_hash,
+            "params_hash": params_hash,
+        }
+        if self.fail:
+            raise RuntimeError("redis unavailable")
+        best_key: str | None = None
+        best_similarity = -1.0
+        for key, record in self.records.items():
+            if (
+                record["namespace"] != namespace
+                or record["model"] != model
+                or record["prompt_version"] != prompt_version
+                or record["context_hash"] != context_hash
+                or record["params_hash"] != params_hash
+            ):
+                continue
+            similarity = _cosine(vector, record["vector"])
+            if similarity > best_similarity:
+                best_key = key
+                best_similarity = similarity
+        if best_key is None:
+            return None
+        record = self.records[best_key]
+        return CacheRecord(
+            key=best_key,
+            payload=record["payload"],
+            similarity=(
+                self.similarity_override
+                if self.similarity_override is not None
+                else best_similarity
+            ),
+            created_at=record["created_at"],
+            hit_count=record["hit_count"],
+        )
+
+    async def store(
+        self,
+        *,
+        vector: list[float],
+        namespace: str,
+        model: str,
+        prompt_version: str,
+        context_hash: str,
+        params_hash: str,
+        payload: dict[str, Any],
+        ttl_seconds: int,
+    ) -> str:
+        if self.fail:
+            raise RuntimeError("redis unavailable")
+        key = f"fake:{len(self.records) + 1}"
+        self.records[key] = {
+            "vector": list(vector),
+            "namespace": namespace,
+            "model": model,
+            "prompt_version": prompt_version,
+            "context_hash": context_hash,
+            "params_hash": params_hash,
+            "payload": payload,
+            "ttl_seconds": ttl_seconds,
+            "created_at": 1_700_000_000.0,
+            "hit_count": 0,
+        }
+        self.stores += 1
+        return key
+
+    async def record_hit(self, key: str) -> None:
+        self.hits += 1
+        if key in self.records:
+            self.records[key]["hit_count"] += 1
+
+    async def record_miss(self) -> None:
+        self.misses += 1
+
+    async def record_error(self) -> None:
+        self.errors += 1
+
+    async def stats(self) -> CacheStoreStats:
+        return CacheStoreStats(
+            available=not self.fail,
+            hits=self.hits,
+            misses=self.misses,
+            stores=self.stores,
+            errors=self.errors,
+            entries=len(self.records),
+        )
+
+    async def clear(self) -> int:
+        deleted = len(self.records)
+        self.records.clear()
+        self.hits = 0
+        self.misses = 0
+        self.stores = 0
+        self.errors = 0
+        return deleted
+
+    async def health(self) -> tuple[bool, str]:
+        if self.fail:
+            return False, "unavailable"
+        return True, "connected"
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
 class ProviderFailure(Exception):
     def __init__(
         self,
@@ -104,6 +264,16 @@ class ProviderFailure(Exception):
         self.body = message
 
 
+class FakeBoundRunnable:
+    def __init__(self, message: Any) -> None:
+        self.message = message
+        self.calls = 0
+
+    async def ainvoke(self, messages: list[Any], config: Any = None) -> Any:
+        self.calls += 1
+        return self.message
+
+
 class FakeModel:
     def __init__(
         self,
@@ -111,10 +281,12 @@ class FakeModel:
         message: FakeMessage | None = None,
         chunks: list[Any] | None = None,
         error: BaseException | None = None,
+        bound_message: Any | None = None,
     ) -> None:
         self.message = message or FakeMessage()
         self.chunks = chunks or []
         self.error = error
+        self.bound_message = bound_message
         self.calls = 0
         self.last_config: Any = None
 
@@ -133,7 +305,11 @@ class FakeModel:
                 raise chunk
             yield chunk
 
-    def bind_tools(self, tools: list[Any], **kwargs: Any) -> tuple[str, list[Any], dict[str, Any]]:
+    def bind_tools(
+        self, tools: list[Any], **kwargs: Any
+    ) -> tuple[str, list[Any], dict[str, Any]] | FakeBoundRunnable:
+        if self.bound_message is not None:
+            return FakeBoundRunnable(self.bound_message)
         return ("bound", tools, kwargs)
 
     def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
@@ -237,6 +413,28 @@ def make_result(
     )
 
 
+def make_tool_turn(
+    *,
+    text: str = "",
+    tool_calls: list[ToolCall] | None = None,
+    role: ModelRole = ModelRole.AGENT,
+) -> ToolTurnResult:
+    calls = tool_calls or []
+    message = AIMessage(
+        content=text,
+        tool_calls=[
+            {"name": call.name, "args": call.arguments, "id": call.id}
+            for call in calls
+        ],
+    )
+    return ToolTurnResult(
+        text=text,
+        tool_calls=calls,
+        llm=make_result(text=text, role=role),
+        message=message,
+    )
+
+
 class FakeLLMService:
     def __init__(
         self,
@@ -244,11 +442,15 @@ class FakeLLMService:
         result: LLMResult | None = None,
         error: BaseException | None = None,
         events: list[StreamEvent] | None = None,
+        tool_turns: list[ToolTurnResult] | None = None,
     ) -> None:
         self.result = result or make_result()
         self.error = error
         self.events = events
+        self.tool_turns = list(tool_turns or [])
         self.chat_kwargs: dict[str, Any] | None = None
+        self.tool_turn_kwargs: dict[str, Any] | None = None
+        self.chat_calls = 0
         self.ready_role: ModelRole | None = None
 
     def assert_ready(self, role: ModelRole) -> None:
@@ -260,10 +462,30 @@ class FakeLLMService:
         message: str | None = None,
         **kwargs: Any,
     ) -> LLMResult:
+        self.chat_calls += 1
         self.chat_kwargs = {"role": role, "message": message, **kwargs}
         if self.error is not None:
             raise self.error
         return self.result
+
+    async def chat_with_tools(
+        self,
+        role: ModelRole,
+        messages: list[Any],
+        tools: list[Any],
+        **kwargs: Any,
+    ) -> ToolTurnResult:
+        self.tool_turn_kwargs = {
+            "role": role,
+            "messages": messages,
+            "tools": tools,
+            **kwargs,
+        }
+        if self.error is not None:
+            raise self.error
+        if self.tool_turns:
+            return self.tool_turns.pop(0)
+        return make_tool_turn(text=self.result.text)
 
     async def stream(self, **kwargs: Any):
         if self.events is not None:

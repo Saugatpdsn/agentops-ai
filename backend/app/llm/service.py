@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Any, Literal
@@ -41,6 +42,8 @@ from app.llm.types import (
     StreamEvent,
     StructuredResult,
     TokenUsage,
+    ToolCall,
+    ToolTurnResult,
 )
 
 logger = get_logger(__name__)
@@ -80,6 +83,60 @@ def _extract_text(content: Any) -> str:
                     parts.append(block["text"])
         return "".join(parts)
     return ""
+
+
+def _extract_tool_calls(message: Any) -> list[ToolCall]:
+    """Normalize LangChain or raw OpenAI tool calls into domain objects."""
+
+    calls: list[ToolCall] = []
+    raw_calls = getattr(message, "tool_calls", None)
+    if isinstance(raw_calls, list):
+        for index, item in enumerate(raw_calls):
+            if not isinstance(item, Mapping):
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            arguments = item.get("args")
+            calls.append(
+                ToolCall(
+                    id=str(item.get("id") or f"call_{index}"),
+                    name=name,
+                    arguments=dict(arguments) if isinstance(arguments, Mapping) else {},
+                )
+            )
+
+    if calls:
+        return calls
+
+    additional = getattr(message, "additional_kwargs", None)
+    raw_calls = additional.get("tool_calls") if isinstance(additional, Mapping) else None
+    if not isinstance(raw_calls, list):
+        return calls
+
+    for index, item in enumerate(raw_calls):
+        if not isinstance(item, Mapping):
+            continue
+        function = item.get("function")
+        if not isinstance(function, Mapping):
+            continue
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                arguments = {}
+        calls.append(
+            ToolCall(
+                id=str(item.get("id") or f"call_{index}"),
+                name=name,
+                arguments=dict(arguments) if isinstance(arguments, Mapping) else {},
+            )
+        )
+    return calls
 
 
 def _as_int(value: Any) -> int:
@@ -463,6 +520,129 @@ class OpenRouterLLMService:
         if last_error is not None:
             raise last_error
         raise InvalidProviderResponseError("No model candidates were available.")
+
+    async def chat_with_tools(
+        self,
+        role: ModelRole,
+        messages: Sequence[BaseMessage],
+        tools: Sequence[Any],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        tool_choice: Any = None,
+        parallel_tool_calls: bool | None = None,
+    ) -> ToolTurnResult:
+        """Run one agent-model turn with verified tool-calling support.
+
+        The model may answer directly or request tool calls. Tool execution is
+        deliberately left to the caller so every MCP call still goes through
+        the existing MCP client service.
+        """
+
+        self.assert_ready(role)
+        if not messages:
+            raise InvalidRequestError("At least one message is required.")
+        if not tools:
+            raise InvalidRequestError("At least one tool is required.")
+
+        chain = self._registry.resolve_chain(role)
+        requested_model = chain[0].model_id
+        effective_temperature, effective_max_tokens = self._defaults(temperature, max_tokens)
+        overall_started = time.perf_counter()
+
+        fallback_reason: str | None = None
+        last_error: Exception | None = None
+        last_capability = None
+
+        for index, spec in enumerate(chain):
+            capabilities = await self._registry.capabilities(spec.model_id)
+            last_capability = capabilities
+            if capabilities.tool_calling is not True:
+                logger.warning(
+                    "model_capability_unverified",
+                    extra={
+                        "model": spec.model_id,
+                        "capability": "tool_calling",
+                        "source": capabilities.source,
+                    },
+                )
+                if fallback_reason is None and index + 1 < len(chain):
+                    fallback_reason = "model_capability_not_supported"
+                continue
+
+            model = self._get_model(spec, effective_temperature, effective_max_tokens)
+            handler = _CaptureHandler()
+            try:
+                bound = model.bind_tools(
+                    list(tools),
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                )
+                response = await bound.ainvoke(messages, config={"callbacks": [handler]})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                mapped = classify_provider_error(exc, model_id=spec.model_id)
+                last_error = mapped
+                logger.warning(
+                    "llm_tool_turn_failed",
+                    extra={
+                        "role": role.value,
+                        "model": spec.model_id,
+                        "attempt": index + 1,
+                        "error_code": mapped.code,
+                        "error": mapped.message,
+                    },
+                )
+                if index + 1 < len(chain) and is_fallback_eligible(mapped):
+                    fallback_reason = mapped.code
+                    continue
+                raise mapped from exc
+
+            result = self._make_result(
+                text=_extract_text(getattr(response, "content", "")),
+                spec=spec,
+                handler=handler,
+                usage_metadata=getattr(response, "usage_metadata", None),
+                response_metadata=getattr(response, "response_metadata", None),
+                latency_ms=(time.perf_counter() - overall_started) * 1000,
+                requested_model=requested_model,
+                fallback_reason=fallback_reason,
+            )
+            tool_calls = _extract_tool_calls(response)
+            logger.info(
+                "llm_tool_turn_completed",
+                extra={
+                    "role": role.value,
+                    "requested_model": requested_model,
+                    "model": result.model,
+                    "provider": result.provider,
+                    "tool_calls": len(tool_calls),
+                    "input_tokens": result.usage.input_tokens,
+                    "output_tokens": result.usage.output_tokens,
+                    "total_tokens": result.usage.total_tokens,
+                    "cost_credits": result.usage.cost_credits,
+                    "latency_ms": result.latency_ms,
+                    "fallback_used": result.fallback_used,
+                },
+            )
+            return ToolTurnResult(
+                text=result.text,
+                tool_calls=tool_calls,
+                llm=result,
+                message=response,
+            )
+
+        if last_error is not None:
+            raise last_error
+        raise ModelCapabilityError(
+            "No configured model has verified tool-calling support.",
+            details={
+                "capability": "tool_calling",
+                "source": last_capability.source if last_capability else "unverified",
+                "models": [spec.model_id for spec in chain],
+            },
+        )
 
     async def structured(
         self,

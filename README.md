@@ -2,9 +2,9 @@
 
 AgentOps AI is an AI engineering portfolio project that will combine **MCP tool use, LLM observability, evaluations, RAG, and semantic caching** into one integrated knowledge assistant.
 
-This repository currently contains **Phase 1 (the centralized OpenRouter LLM gateway), Phase 2 (local document RAG with citations), and Phase 3 (MCP client plus knowledge and research tool servers)**. Later phases add the LangGraph agent, Redis semantic caching, Langfuse/OpenTelemetry, Ragas evaluations, the Streamlit dashboard, PostgreSQL, and Docker Compose.
+This repository currently contains **Phase 1 (the centralized OpenRouter LLM gateway), Phase 2 (local document RAG with citations), Phase 3 (MCP client plus knowledge and research tool servers), Phase 4 (a bounded LangGraph agent that orchestrates those tools), and Phase 5 (a Redis semantic cache for grounded answers)**. Later phases add Langfuse/OpenTelemetry, Ragas evaluations, the Streamlit dashboard, PostgreSQL, and Docker Compose.
 
-> Phases 1–3 are real, runnable, and tested. The roadmap and current limitations are listed below.
+> Phases 1–5 are real, runnable, and tested. The roadmap and current limitations are listed below.
 
 ---
 
@@ -48,8 +48,6 @@ Implemented and verified:
 - RAG readiness check and honest feature flags in `/api/v1/info`.
 - Real FastEmbed + Chroma end-to-end smoke test passed on this Windows host.
 
-Not implemented yet (later phases): LangGraph agent, Redis semantic cache, Langfuse, OpenTelemetry, Ragas evaluations, Streamlit dashboard, PostgreSQL/Alembic, Docker Compose.
-
 ### Phase 3 — MCP client and tool servers
 
 Implemented and verified:
@@ -65,6 +63,36 @@ Implemented and verified:
 - `GET /api/v1/mcp/servers`, `GET /api/v1/mcp/tools`, and `POST /api/v1/mcp/tools/call`.
 - MCP readiness/feature reporting in `/api/v1/info`.
 - Real end-to-end smoke test: API → MCP client → knowledge server → HTTP API → FastEmbed → Chroma retrieval.
+
+### Phase 4 — LangGraph agent orchestration
+
+Implemented and verified:
+
+- Bounded LangGraph state machine: `agent → tools → agent → … → answer`.
+- Tool discovery and binding through the existing MCP client, with the OpenRouter catalog tool-calling gate.
+- MCP tools exposed to the model as OpenAI-compatible function definitions with safe aliases.
+- Tool calls executed through `MCPClientService`, with per-call traces, errors, and latency.
+- Automatic fallback to a direct answer when tools are disabled, unavailable, or not requested.
+- Final-answer synthesis from tool observations when the step limit is reached.
+- Aggregated token usage, provider-reported cost, model calls, and total latency per run.
+- `POST /api/v1/agent/run` and agent fields in `/api/v1/info`.
+- Real end-to-end smoke test: LangGraph → MCP client → knowledge server → FastAPI → FastEmbed → ChromaDB.
+
+### Phase 5 — Redis semantic cache
+
+Implemented and verified:
+
+- Redis Stack (RediSearch) vector index for embedding-similarity cache lookups.
+- Cache key includes the question embedding, answer model, prompt version, retrieved-context hash, and generation parameters.
+- TTL-based expiry plus version filters that make old prompt/context entries unreachable.
+- Fail-open behavior: a Redis outage degrades to uncached answers instead of failing requests.
+- Per-entry hit counts plus aggregate hits, misses, stores, errors, entries, and hit rate.
+- `cache` metadata on RAG responses (`hit`, `reason`, `similarity`, `age_seconds`).
+- `GET /api/v1/cache/stats`, `POST /api/v1/cache/clear`, and cache fields in `/api/v1/info`.
+- Optional readiness check for Redis when the cache is enabled.
+- Real end-to-end smoke test: FastEmbed → ChromaDB retrieval → Redis Stack KNN → cached answer with one LLM call across two identical queries.
+
+Not implemented yet (later phases): Langfuse, OpenTelemetry, Ragas evaluations, Streamlit dashboard, PostgreSQL/Alembic, Docker Compose.
 
 ---
 
@@ -219,14 +247,49 @@ Invoke-RestMethod -Method Post `
 
 The first discovery or call starts the servers and takes a few seconds. Tool discovery is cached for `MCP_TOOL_CACHE_SECONDS`.
 
-### 7. Run tests and lint
+### 7. Run the LangGraph agent
+
+The agent discovers MCP tools, lets the configured agent model choose tools, executes them, and returns a final answer with a trace.
+
+```powershell
+$body = @{
+  question = "What is the refund window?"
+  max_steps = 4
+} | ConvertTo-Json
+
+Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/v1/agent/run `
+  -ContentType "application/json" `
+  -Body $body
+```
+
+Set `use_tools = false` for a direct answer without MCP tools. If MCP is disabled or no tools are discovered, the agent falls back to a direct answer and reports `stopped_reason = "no_tools"`.
+
+### 8. Enable the semantic cache (optional)
+
+The cache requires **Redis Stack** (RediSearch), not plain Redis.
+
+```powershell
+docker run -d --name agentops-redis -p 6379:6379 redis/redis-stack-server:latest
+```
+
+Set `SEMANTIC_CACHE_ENABLED=true` in `.env`. The first identical RAG query is a miss and calls the model; the second is a hit and skips the model. Responses include a `cache` object.
+
+```powershell
+Invoke-RestMethod http://localhost:8000/api/v1/cache/stats | ConvertTo-Json
+Invoke-RestMethod -Method Post http://localhost:8000/api/v1/cache/clear
+```
+
+The cache fails open: if Redis is unavailable, RAG answers continue uncached. `GET /health/ready` reports a failed `semantic_cache` check only when the cache is enabled.
+
+### 9. Run tests and lint
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
 .\.venv\Scripts\python.exe -m ruff check backend tests
 ```
 
-Expected: **161 passed, 2 skipped**. Both skipped tests are opt-in live tests (OpenRouter completion and real embedding download).
+Expected: **205 passed, 3 skipped**. The skipped tests are opt-in live tests (OpenRouter completion, real embedding download, and Redis Stack cache).
 
 ---
 
@@ -287,8 +350,18 @@ All settings are environment variables, loaded from `.env` when present.
 | `MCP_RESEARCH_MAX_BYTES` | No | `2000000` | Maximum research response bytes. |
 | `MCP_RESEARCH_MAX_CHARS` | No | `20000` | Maximum extracted research characters. |
 | `MCP_RESEARCH_USER_AGENT` | No | `AgentOpsAI/0.1 (+local research tool)` | Outbound research user agent. |
+| `AGENT_ENABLED` | No | `true` | Enable the LangGraph agent endpoint. |
+| `AGENT_MAX_STEPS` | No | `4` | Hard upper bound for agent turns before final-answer synthesis. |
+| `SEMANTIC_CACHE_ENABLED` | No | `false` | Enable the Redis semantic cache. |
+| `REDIS_URL` | No | `redis://localhost:6379/0` | Redis Stack connection URL. |
+| `SEMANTIC_CACHE_INDEX` | No | `agentops_semantic_cache` | RediSearch index name. |
+| `SEMANTIC_CACHE_KEY_PREFIX` | No | `agentops:cache` | Key prefix for entries and stats. |
+| `SEMANTIC_CACHE_TTL_SECONDS` | No | `86400` | Entry TTL (60–2,592,000). |
+| `SEMANTIC_CACHE_SIMILARITY_THRESHOLD` | No | `0.95` | Minimum cosine similarity for a hit. |
+| `SEMANTIC_CACHE_TIMEOUT_SECONDS` | No | `1.5` | Redis connect/command timeout. |
+| `SEMANTIC_CACHE_PROMPT_VERSION` | No | derived | Optional override; empty derives from the grounded prompt text. |
 
-Later-phase variables (`DATABASE_URL`, `REDIS_URL`, Langfuse keys) are present in `.env.example` with comments and are not consumed yet.
+Later-phase variables (`DATABASE_URL`, Langfuse keys) are present in `.env.example` with comments and are not consumed yet.
 
 ---
 
@@ -297,7 +370,7 @@ Later-phase variables (`DATABASE_URL`, `REDIS_URL`, Langfuse keys) are present i
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Liveness with version and request ID. |
-| `GET` | `/health/ready` | Checks API key and primary model; when RAG is enabled, also checks the Chroma collection. Returns `503` when not ready. |
+| `GET` | `/health/ready` | Checks API key and primary model; when RAG is enabled, also checks the Chroma collection; when the cache is enabled, checks Redis. Returns `503` when not ready. |
 | `GET` | `/api/v1/info` | Sanitized runtime configuration and honest feature flags. |
 | `GET` | `/api/v1/models` | Configured roles, catalog metadata, and verified capabilities. `?refresh=true` bypasses the catalog cache. |
 | `POST` | `/api/v1/chat` | Non-streaming chat through OpenRouter. |
@@ -313,6 +386,9 @@ Later-phase variables (`DATABASE_URL`, `REDIS_URL`, Langfuse keys) are present i
 | `GET` | `/api/v1/mcp/servers` | MCP server connection status and tool counts. |
 | `GET` | `/api/v1/mcp/tools` | Discovered MCP tools, schemas, and model bindability. `?refresh=true` bypasses the cache. |
 | `POST` | `/api/v1/mcp/tools/call` | Invoke an MCP tool with JSON arguments. |
+| `POST` | `/api/v1/agent/run` | Run the bounded LangGraph agent with optional MCP tools. |
+| `GET` | `/api/v1/cache/stats` | Cache configuration, availability, counters, entries, and hit rate. |
+| `POST` | `/api/v1/cache/clear` | Delete all cache entries and reset counters. |
 | `GET` | `/docs` | Swagger UI. |
 | `GET` | `/openapi.json` | OpenAPI schema. |
 
@@ -376,6 +452,51 @@ data: {"answer":"Hello","metadata":{...},"usage":{...}}
 event: error
 data: {"error":{"code":"openrouter_rate_limited","message":"…","details":{},"request_id":"…"}}
 ```
+
+### Agent request and response
+
+```json
+{
+  "question": "What is the refund window?",
+  "history": [],
+  "use_tools": true,
+  "max_steps": 4,
+  "temperature": 0,
+  "max_tokens": 512
+}
+```
+
+The response includes the answer, why the run stopped, the MCP tool calls with arguments/results/latency, a compact trace, aggregated usage, and final model metadata.
+
+```json
+{
+  "answer": "Refunds are available within 30 days [1].",
+  "stopped_reason": "final_answer",
+  "steps": 2,
+  "tool_calls": [
+    {
+      "step": 1,
+      "tool": "knowledge.search_documents",
+      "arguments": {"query": "refund window", "top_k": 4},
+      "is_error": false,
+      "text": "…",
+      "latency_ms": 2841.2
+    }
+  ],
+  "trace": [
+    {"type": "agent", "name": "agent", "detail": "1 tool call(s)", "latency_ms": 812.0},
+    {"type": "tool", "name": "knowledge.search_documents", "detail": "ok", "latency_ms": 2841.2},
+    {"type": "agent", "name": "agent", "detail": "final answer", "latency_ms": 640.1},
+    {"type": "answer", "name": "answer", "detail": "final_answer", "latency_ms": 0.1}
+  ],
+  "metadata": {"requested_model": "…", "model": "…", "provider": "…", "role": "agent", "latency_ms": 640.1, "fallback_used": false, "generation_id": "…", "request_id": "…"},
+  "usage": {"input_tokens": 120, "output_tokens": 32, "total_tokens": 152, "cached_tokens": 0, "cost_credits": 0.0004, "cost_source": "provider_reported"},
+  "model_calls": 2,
+  "total_latency_ms": 4302.7
+}
+```
+
+Values above illustrate the shape, not a real response.
 
 ---
 
@@ -495,7 +616,7 @@ Tool discovery and tool binding are separate:
 - An unverified capability is treated as unsupported, never assumed.
 - `capability_source` and `capability_error` explain the decision.
 
-Phase 4 will use this gate before binding tools to the LangGraph agent.
+The Phase 4 agent uses this gate before binding tools.
 
 ### Research safety
 
@@ -511,6 +632,34 @@ The research server is conservative by default:
 - `MCP_RESEARCH_ALLOW_PRIVATE_HOSTS=true` exists for local testing only.
 
 Expected tool failures are returned as MCP tool errors (`is_error=true`) with a readable reason. Unexpected Python exceptions are replaced by the MCP SDK with a generic message so internals are not leaked.
+
+---
+
+## Agent behavior
+
+### Graph
+
+```text
+agent (reason / choose tools) ──> tools (MCP) ──> agent ──> … ──> answer
+```
+
+- `agent` calls the `agent` model role with discovered MCP tools bound as function definitions.
+- `tools` executes requested tools through `MCPClientService` and feeds normalized results back as tool messages.
+- `answer` returns the model's final answer, or synthesizes one from tool observations when `AGENT_MAX_STEPS` is reached.
+- Every model call still goes through `OpenRouterLLMService`; no provider SDK is called from the agent.
+
+### Bounded execution
+
+- `AGENT_MAX_STEPS` is a hard upper bound; a request may ask for fewer steps but cannot exceed the setting.
+- Tool errors are returned to the model as observations instead of crashing the run.
+- The final response records `stopped_reason`: `final_answer`, `max_steps`, `no_tools`, or `direct_answer`.
+
+### Tool binding
+
+- Tools are only bound when the OpenRouter catalog confirms `tool_calling=true` for the configured agent model.
+- MCP qualified names such as `knowledge.search_documents` are exposed to the model with safe aliases such as `knowledge__search_documents`; traces report the qualified name.
+- If MCP is disabled or no tools are discovered, the agent answers directly and reports `no_tools`.
+- `use_tools=false` skips MCP discovery entirely and answers through the `answer` role.
 
 ---
 
@@ -539,6 +688,7 @@ Expected tool failures are returned as MCP tool errors (`is_error=true`) with a 
 | MCP server timeout | `504` | `mcp_timeout` |
 | MCP tool not found | `404` | `mcp_tool_not_found` |
 | MCP tool call failed | `502` | `mcp_tool_call_failed` |
+| Agent disabled | `503` | `agent_disabled` |
 | Invalid request | `400` | `invalid_request` |
 | Request validation failure | `422` | `request_validation_error` |
 | Unknown route | `404` | `http_error` |
@@ -571,6 +721,7 @@ The correlation foundation covers Phases 1–3:
 - Tokens, cost, latency, model, fallback state, and errors are logged per LLM call.
 - RAG logs ingestion (document, chunk count, characters, replacement, embedding model), retrieval (query length, top-k, hits, latency), and answers (retrieved count, prompt sources, citations, grounded, model, tokens, cost, latency).
 - MCP logs discovery (servers, connected count, tools), tool calls (server, tool, error flag, latency), server timeouts, and server failures.
+- Agent logs completed runs (stopped reason, steps, tool calls/errors, model calls, tokens, cost, latency), tool executions, and no-tool fallbacks.
 - Prompts, completions, document text, fetched page text, headers, and keys are **not** logged.
 
 Langfuse and OpenTelemetry spans are Phase 6. The current `GET /api/v1/info` feature flags explicitly report them as disabled.
@@ -587,12 +738,16 @@ agentops-ai/
 │       │   ├── deps.py
 │       │   ├── errors.py
 │       │   └── routes/
+│       │       ├── agent.py
 │       │       ├── chat.py
 │       │       ├── health.py
 │       │       ├── info.py
 │       │       ├── knowledge.py
 │       │       ├── mcp.py
 │       │       └── rag.py
+│       ├── agent/
+│       │   ├── service.py
+│       │   └── types.py
 │       ├── core/
 │       │   ├── config.py
 │       │   ├── context.py
@@ -625,6 +780,7 @@ agentops-ai/
 │       └── main.py
 ├── tests/
 │   ├── integration/
+│   │   ├── test_agent_api.py
 │   │   ├── test_api.py
 │   │   ├── test_chroma_store.py
 │   │   ├── test_knowledge_api.py
@@ -632,6 +788,7 @@ agentops-ai/
 │   │   ├── test_mcp_service.py
 │   │   └── test_rag_service.py
 │   ├── unit/
+│   │   ├── test_agent_service.py
 │   │   ├── test_catalog.py
 │   │   ├── test_chunking.py
 │   │   ├── test_config.py
@@ -651,7 +808,8 @@ agentops-ai/
 │   ├── architecture.md
 │   ├── phase-1.md
 │   ├── phase-2.md
-│   └── phase-3.md
+│   ├── phase-3.md
+│   └── phase-4.md
 ├── data/                       # local Chroma + embedding cache (gitignored)
 ├── .env.example
 ├── .gitattributes
@@ -669,6 +827,7 @@ The default suite uses mocks and fake embeddings, and makes **no real API calls 
 - Phase 1: settings parsing and secret handling, OpenRouter error classification and redaction, catalog parsing/caching/refresh, role and fallback resolution, usage/cost capture, streaming behavior, capability refusal, and API envelopes/request IDs.
 - Phase 2: text normalization, chunk bounds/overlap/offsets, loader decoding and PDF handling, prompt budgeting and citation extraction, real Chroma persistence with fake embeddings, idempotent ingestion, source replacement, retrieval filters, grounded/no-evidence answers, document lifecycle, upload APIs, RAG-disabled behavior, and readiness.
 - Phase 3: research URL validation and private-host blocking, HTML extraction and truncation, knowledge server API-error mapping, real stdio MCP discovery, tool caching/refresh, real tool invocation and error propagation, disabled/unknown-tool behavior, catalog-gated bindability, MCP API responses, and configuration validation.
+- Phase 4: LangGraph tool-call/final-answer flow, MCP tool argument forwarding, tool-error observations, step-limit synthesis, direct-answer fallback when tools are absent or disabled, bindability refusal, agent-disabled behavior, agent API response shape, validation errors, and aggregated usage/trace metadata.
 
 ### Live smoke tests
 
@@ -706,8 +865,9 @@ In this environment, the public model catalog was verified live, and the real Fa
   - `pypdf 7.2.0`
   - `numpy 2.5.5`
   - `mcp 2.3.0`
+  - `langgraph 1.2.25`
 - `langchain-openrouter` is classified as **Beta** upstream. It is pinned exactly to `0.3.0` so future releases do not change behavior silently.
-- `langchain-openrouter 0.3.0` requires `langchain-core >= 1.8.3` and `openrouter >= 0.9.2`. Future LangGraph/Ragas integrations must be checked against this LangChain 1.x line before Phases 4 and 7.
+- `langchain-openrouter 0.3.0` requires `langchain-core >= 1.8.3` and `openrouter >= 0.9.2`. `langgraph 1.2.25` was verified against the installed `langchain-core 1.8.5`; Ragas must still be checked against this LangChain 1.x line before Phase 7.
 - OpenRouter's current Chat Completions API returns usage and cost automatically. The deprecated `usage`/`stream_options` request parameters are intentionally not sent.
 - The catalog's `pricing.overrides` field is a list, not a string map; the parser treats pricing as opaque because it is not used.
 - Windows does not support `uvloop`; standard asyncio/uvicorn is used.
@@ -727,11 +887,11 @@ In this environment, the public model catalog was verified live, and the real Fa
 | 1 | Foundation, OpenRouter gateway, model registry, API, tests | **Implemented** |
 | 2 | Document ingestion, chunking, ChromaDB RAG, citations | **Implemented** |
 | 3 | Knowledge and Research MCP servers, real MCP client | **Implemented** |
-| 4 | LangGraph stateful agent with MCP tool orchestration | Planned |
+| 4 | LangGraph stateful agent with MCP tool orchestration | **Implemented** |
 | 5 | Redis semantic cache with TTL, versioning, analytics | Planned |
 | 6 | Langfuse + OpenTelemetry traces and spans | Planned |
 | 7 | Ragas + custom evaluations, datasets, regressions | Planned |
 | 8 | Streamlit multipage dashboard | Planned |
 | 9 | PostgreSQL/Alembic, Docker Compose, integration tests | Planned |
 
-See `docs/architecture.md` for the target system architecture, `docs/phase-1.md` for Phase 1 decisions, `docs/phase-2.md` for the RAG implementation, and `docs/phase-3.md` for the MCP client and tool-server details.
+See `docs/architecture.md` for the target system architecture, `docs/phase-1.md` for Phase 1 decisions, `docs/phase-2.md` for the RAG implementation, `docs/phase-3.md` for the MCP client and tool-server details, and `docs/phase-4.md` for the LangGraph agent.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 from tests.fakes import (
     FakeCatalog,
     FakeChunk,
@@ -246,6 +247,82 @@ async def test_bind_tools_returns_runnable_when_supported() -> None:
     bound = await service.bind_tools(ModelRole.AGENT, tools=[{"name": "search"}])
 
     assert bound[0] == "bound"
+
+
+async def test_chat_with_tools_parses_langchain_tool_calls() -> None:
+    catalog = FakeCatalog(capabilities=ModelCapabilities(tool_calling=True, source="catalog"))
+    model = FakeModel(
+        bound_message=AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "knowledge__search_documents",
+                    "args": {"query": "refunds"},
+                    "id": "call-1",
+                }
+            ],
+        )
+    )
+    service = _service(_settings(openrouter_validate_models=True), {"test/primary": model}, catalog)
+
+    turn = await service.chat_with_tools(
+        ModelRole.AGENT,
+        [HumanMessage(content="Question?")],
+        tools=[{"type": "function", "function": {"name": "knowledge__search_documents"}}],
+    )
+
+    assert turn.text == ""
+    assert len(turn.tool_calls) == 1
+    assert turn.tool_calls[0].id == "call-1"
+    assert turn.tool_calls[0].name == "knowledge__search_documents"
+    assert turn.tool_calls[0].arguments == {"query": "refunds"}
+    assert turn.llm.role is ModelRole.AGENT
+
+
+async def test_chat_with_tools_parses_raw_openai_tool_calls() -> None:
+    catalog = FakeCatalog(capabilities=ModelCapabilities(tool_calling=True, source="catalog"))
+    model = FakeModel(
+        bound_message=AIMessage(
+            content="",
+            additional_kwargs={
+                "tool_calls": [
+                    {
+                        "id": "call-raw",
+                        "function": {
+                            "name": "research__fetch_url",
+                            "arguments": '{"url": "https://example.com"}',
+                        },
+                    }
+                ]
+            },
+        )
+    )
+    service = _service(_settings(openrouter_validate_models=True), {"test/primary": model}, catalog)
+
+    turn = await service.chat_with_tools(
+        ModelRole.AGENT,
+        [HumanMessage(content="Question?")],
+        tools=[{"type": "function", "function": {"name": "research__fetch_url"}}],
+    )
+
+    assert turn.tool_calls[0].id == "call-raw"
+    assert turn.tool_calls[0].name == "research__fetch_url"
+    assert turn.tool_calls[0].arguments == {"url": "https://example.com"}
+
+
+async def test_chat_with_tools_refuses_unverified_capability() -> None:
+    catalog = FakeCatalog(capabilities=ModelCapabilities(tool_calling=False, source="catalog"))
+    model = FakeModel()
+    service = _service(_settings(openrouter_validate_models=True), {"test/primary": model}, catalog)
+
+    with pytest.raises(ModelCapabilityError):
+        await service.chat_with_tools(
+            ModelRole.AGENT,
+            [HumanMessage(content="Question?")],
+            tools=[{"type": "function", "function": {"name": "search"}}],
+        )
+
+    assert model.calls == 0
 
 
 async def test_request_id_and_fallback_metadata_survive_result() -> None:

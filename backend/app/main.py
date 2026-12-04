@@ -3,8 +3,9 @@
 Phase 1 exposes the centralized OpenRouter gateway, model metadata, and health
 endpoints. Phase 2 adds local document ingestion, ChromaDB retrieval, and
 grounded answers with citations. Phase 3 adds MCP server discovery and tool
-invocation. Later phases add LangGraph, caching, observability, evals, and the
-Streamlit dashboard.
+invocation. Phase 4 adds a bounded LangGraph agent that orchestrates those
+tools. Phase 5 adds a Redis semantic cache for grounded answers. Later phases
+add observability, evals, and the Streamlit dashboard.
 """
 
 from __future__ import annotations
@@ -14,8 +15,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.agent.service import AgentService
 from app.api.errors import register_exception_handlers
-from app.api.routes import chat, health, info, knowledge, mcp, rag
+from app.api.routes import agent, cache, chat, health, info, knowledge, mcp, rag
+from app.cache.service import SemanticCacheService
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.core.request_context import RequestContextMiddleware
@@ -41,8 +44,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     llm_service = OpenRouterLLMService(settings, registry, catalog)
     embeddings = build_embedding_provider(settings)
     rag_store = ChromaChunkStore(settings, embeddings)
-    rag_service = RAGService(settings, rag_store, embeddings, llm_service)
+    cache_service = SemanticCacheService(settings, embeddings)
+    rag_service = RAGService(
+        settings, rag_store, embeddings, llm_service, cache_service
+    )
     mcp_service = MCPClientService(settings, registry)
+    agent_service = AgentService(settings, llm_service, mcp_service)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -62,11 +69,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if settings.mcp_enabled
                     else []
                 ),
+                "agent_enabled": settings.agent_enabled,
+                "agent_max_steps": settings.agent_max_steps,
+                "semantic_cache_enabled": settings.semantic_cache_enabled,
+                "semantic_cache_index": settings.semantic_cache_index,
             },
         )
         try:
             yield
         finally:
+            await cache_service.aclose()
             await rag_service.aclose()
             await llm_service.aclose()
             logger.info("app_stopped", extra={"service": settings.app_name})
@@ -79,7 +91,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "OpenRouter LLM gateway with verified model capabilities. Phase 2 "
             "adds local document ingestion, semantic search, and grounded "
             "answers with citations. Phase 3 adds MCP tool discovery and "
-            "invocation."
+            "invocation. Phase 4 adds a bounded LangGraph agent that orchestrates "
+            "MCP tools. Phase 5 adds a Redis semantic cache for grounded answers."
         ),
         lifespan=lifespan,
         docs_url="/docs",
@@ -93,7 +106,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.llm_service = llm_service
     app.state.rag_store = rag_store
     app.state.rag_service = rag_service
+    app.state.cache_service = cache_service
     app.state.mcp_service = mcp_service
+    app.state.agent_service = agent_service
 
     app.add_middleware(RequestContextMiddleware)
     origins = settings.cors_origin_list
@@ -112,6 +127,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(knowledge.router, prefix=settings.api_prefix)
     app.include_router(rag.router, prefix=settings.api_prefix)
     app.include_router(mcp.router, prefix=settings.api_prefix)
+    app.include_router(agent.router, prefix=settings.api_prefix)
+    app.include_router(cache.router, prefix=settings.api_prefix)
 
     register_exception_handlers(app)
 

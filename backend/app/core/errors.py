@@ -184,6 +184,21 @@ class MCPToolCallError(AppError):
     status_code = 502
 
 
+class AgentDisabledError(AppError):
+    code = "agent_disabled"
+    status_code = 503
+
+
+class CacheDisabledError(AppError):
+    code = "cache_disabled"
+    status_code = 503
+
+
+class CacheUnavailableError(AppError):
+    code = "cache_unavailable"
+    status_code = 503
+
+
 def sanitize_provider_message(value: Any, *, limit: int = 500) -> str:
     """Redact credentials and truncate provider messages before logging/returning."""
 

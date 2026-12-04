@@ -171,3 +171,31 @@ def test_invalid_mcp_timeouts_are_rejected() -> None:
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None, mcp_tool_timeout_seconds=0)
+
+
+def test_semantic_cache_defaults_are_safe() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.semantic_cache_enabled is False
+    assert settings.redis_url == "redis://localhost:6379/0"
+    assert settings.semantic_cache_ttl_seconds == 86_400
+    assert 0 <= settings.semantic_cache_similarity_threshold <= 1
+
+
+def test_invalid_redis_url_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, redis_url="http://localhost:6379/0")
+
+
+def test_invalid_cache_index_and_prefix_are_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, semantic_cache_index="bad index!")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, semantic_cache_key_prefix="bad prefix!")
+
+
+def test_empty_cache_prompt_version_becomes_none() -> None:
+    settings = Settings(_env_file=None, semantic_cache_prompt_version="   ")
+
+    assert settings.semantic_cache_prompt_version is None

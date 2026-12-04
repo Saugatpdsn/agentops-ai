@@ -245,6 +245,13 @@ class RAGQueryRequest(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1, le=100_000)
 
 
+class CacheInfoResponse(BaseModel):
+    hit: bool
+    reason: str
+    similarity: float | None = None
+    age_seconds: float | None = None
+
+
 class RAGQueryResponse(BaseModel):
     answer: str
     grounded: bool
@@ -254,6 +261,27 @@ class RAGQueryResponse(BaseModel):
     total_latency_ms: float
     metadata: LLMMetadataResponse | None = None
     usage: TokenUsageResponse | None = None
+    cache: CacheInfoResponse | None = None
+
+
+class CacheStatsResponse(BaseModel):
+    enabled: bool
+    available: bool
+    backend: str
+    index: str
+    ttl_seconds: int
+    similarity_threshold: float
+    prompt_version: str
+    hits: int
+    misses: int
+    stores: int
+    errors: int
+    entries: int | None = None
+    hit_rate: float | None = None
+
+
+class CacheClearResponse(BaseModel):
+    deleted: int
 
 
 class KnowledgeStatsResponse(BaseModel):
@@ -266,6 +294,46 @@ class KnowledgeStatsResponse(BaseModel):
     embedding_dimension: int | None = None
     chunk_size: int
     chunk_overlap: int
+
+
+class AgentRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=50_000)
+    system: str | None = Field(default=None, max_length=20_000)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=50)
+    use_tools: bool = True
+    max_steps: int | None = Field(default=None, ge=1, le=12)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int | None = Field(default=None, ge=1, le=100_000)
+
+
+class AgentToolExecutionResponse(BaseModel):
+    step: int
+    tool: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    is_error: bool
+    text: str
+    latency_ms: float
+
+
+class AgentTraceEventResponse(BaseModel):
+    type: Literal["agent", "tool", "answer"]
+    name: str
+    detail: str | None = None
+    latency_ms: float | None = None
+
+
+class AgentRunResponse(BaseModel):
+    answer: str
+    stopped_reason: Literal["final_answer", "max_steps", "no_tools", "direct_answer"]
+    steps: int
+    tool_calls: list[AgentToolExecutionResponse] = Field(default_factory=list)
+    trace: list[AgentTraceEventResponse] = Field(default_factory=list)
+    metadata: LLMMetadataResponse | None = None
+    usage: TokenUsageResponse | None = None
+    model_calls: int
+    total_latency_ms: float
 
 
 class RAGInfo(BaseModel):
@@ -285,6 +353,21 @@ class MCPInfo(BaseModel):
     knowledge_server: bool = False
     research_server: bool = False
     tool_calling_model: str | None = None
+
+
+class AgentInfo(BaseModel):
+    enabled: bool
+    max_steps: int
+    endpoint: str = "/api/v1/agent/run"
+
+
+class CacheInfo(BaseModel):
+    enabled: bool
+    backend: str = "redis-stack"
+    index: str
+    ttl_seconds: int
+    similarity_threshold: float
+    prompt_version: str
 
 
 class MCPServerResponse(BaseModel):
@@ -365,4 +448,6 @@ class InfoResponse(BaseModel):
     llm: LLMInfo
     rag: RAGInfo
     mcp: MCPInfo
+    agent: AgentInfo
+    cache: CacheInfo
     features: FeatureFlags

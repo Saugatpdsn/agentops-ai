@@ -5,7 +5,10 @@ from __future__ import annotations
 from fastapi import APIRouter, Query
 
 from app.api.deps import ModelRegistryDep, SettingsDep
+from app.rag.prompts import rag_prompt_version
 from app.schemas import (
+    AgentInfo,
+    CacheInfo,
     FeatureFlags,
     InfoResponse,
     LLMInfo,
@@ -56,9 +59,24 @@ async def info(settings: SettingsDep) -> InfoResponse:
             research_server=settings.mcp_research_enabled,
             tool_calling_model=settings.agent_model,
         ),
+        agent=AgentInfo(
+            enabled=settings.agent_enabled,
+            max_steps=settings.agent_max_steps,
+        ),
+        cache=CacheInfo(
+            enabled=settings.semantic_cache_enabled,
+            index=settings.semantic_cache_index,
+            ttl_seconds=settings.semantic_cache_ttl_seconds,
+            similarity_threshold=settings.semantic_cache_similarity_threshold,
+            prompt_version=(
+                settings.semantic_cache_prompt_version or rag_prompt_version()
+            ),
+        ),
         features=FeatureFlags(
             rag=settings.rag_enabled,
             mcp=settings.mcp_enabled,
+            langgraph_agent=settings.agent_enabled,
+            semantic_cache=settings.semantic_cache_enabled,
         ),
     )
 

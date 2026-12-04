@@ -21,6 +21,8 @@ dependencies = [
     "pypdf>=5,<8",
     "python-multipart>=0.0.20,<1",
     "mcp==2.3.0",
+    "langgraph>=1.2,<2",
+    "redis>=5,<7",
 ]
 
 [project.optional-dependencies]

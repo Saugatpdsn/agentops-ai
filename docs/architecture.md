@@ -1,6 +1,6 @@
 # AgentOps AI — Architecture
 
-This document describes the target system and the boundaries that Phases 1–3 establish. It separates what is implemented from what is planned so the repository never implies capabilities that do not exist yet.
+This document describes the target system and the boundaries that Phases 1–5 establish. It separates what is implemented from what is planned so the repository never implies capabilities that do not exist yet.
 
 ---
 
@@ -27,6 +27,7 @@ AgentOps AI is a knowledge assistant that answers questions over ingested docume
 │ LangGraph│ │ RAG pipeline  │ │ Redis semantic     │
 │ agent    │ │ ChromaDB      │ │ cache              │
 │ Phase 4  │ │ Phase 2       │ │ Phase 5            │
+│ (impl.)  │ │ (implemented) │ │                    │
 └───┬──────┘ └───────┬───────┘ └────────────────────┘
     │                │
     │        ┌───────▼────────┐
@@ -61,8 +62,8 @@ PostgreSQL (Phase 9) stores documents, sessions, eval runs
 | Model catalog | OpenRouter catalog cache and capability truth source | 1 |
 | RAG pipeline | Ingestion, chunking, local embeddings, Chroma retrieval, citations | 2 (implemented) |
 | MCP servers | Knowledge search and research tools exposed over MCP | 3 (implemented) |
-| LangGraph agent | Stateful tool selection and orchestration | 4 |
-| Semantic cache | Embedding-similarity cache with TTL and version keys | 5 |
+| LangGraph agent | Stateful tool selection and orchestration | 4 (implemented) |
+| Semantic cache | Embedding-similarity cache with TTL and version keys | 5 (implemented) |
 | Observability | Langfuse traces and OpenTelemetry spans/metrics | 6 |
 | Evaluations | Ragas and custom metrics, datasets, regression gates | 7 |
 | Persistence | PostgreSQL + Alembic for durable records | 9 |
@@ -196,6 +197,34 @@ MCPToolCallResponse
 
 The knowledge server calls back into FastAPI at `MCP_SERVER_API_BASE_URL`; the research server performs outbound HTTP(S) after URL validation. Failed tools return `is_error=true` and a readable reason rather than crashing the API.
 
+### Phase 4 LangGraph agent
+
+```text
+Client
+  │ POST /api/v1/agent/run
+  ▼
+AgentService.run()
+  ├─ AGENT_ENABLED?              otherwise agent_disabled
+  ├─ use_tools=false?            direct answer through answer role
+  ├─ discover MCP tools          MCPClientService.list_tools()
+  ├─ bindability gate            catalog tool_calling=true required
+  ├─ build tool definitions      safe aliases + MCP descriptors
+  ▼
+LangGraph
+  ├─ agent node                  OpenRouterLLMService.chat_with_tools()
+  │    ├─ tool calls?            -> tools node
+  │    └─ final text?            -> answer node
+  ├─ tools node                  MCPClientService.call_tool() per call
+  │    ├─ observation            ToolMessage back to agent
+  │    └─ error                  readable observation, run continues
+  ├─ loop bound                  AGENT_MAX_STEPS
+  └─ answer node                 final text or synthesis from observations
+  ▼
+AgentRunResponse                 answer, trace, tool calls, usage, latency
+```
+
+The agent never calls MCP or a provider SDK directly. Tool binding is capability-gated, tool errors become observations, and the step limit is enforced before another model turn.
+
 ---
 
 ## 4. LLM gateway design
@@ -274,6 +303,7 @@ OpenRouter returns usage and cost automatically. Phase 1 deliberately does not s
 | `POST /api/v1/knowledge/search` | Semantic retrieval only. |
 | `GET /api/v1/knowledge/stats` | Index counts and configuration. |
 | `POST /api/v1/rag/query` | Grounded answer with citations. |
+| `POST /api/v1/agent/run` | Bounded LangGraph agent with optional MCP tools. |
 
 Errors share one envelope:
 
@@ -340,12 +370,13 @@ A raw ASGI middleware assigns a request ID, stores it in a context variable, and
 - Tool definitions are only reported as bindable when the OpenRouter catalog confirms `tool_calling=true`. Unverified is treated as unsupported.
 - Every discovery or call uses a fresh subprocess connection, so a crashed server cannot poison later requests.
 
-### Phase 4 — LangGraph agent
+### Phase 4 — LangGraph agent (implemented)
 
-- Graph nodes: classify, retrieve, call tool, reflect, answer.
-- State includes messages, tool results, retrieved chunks, and trace metadata.
-- Every LLM step still goes through the centralized service.
-- Tool loops are bounded to prevent runaway cost.
+- Graph nodes: `agent` (reason and choose tools), `tools` (MCP execution), and `answer` (final text or synthesis).
+- State includes messages, discovered tool definitions, tool results, trace metadata, and aggregated usage.
+- Every model step still goes through the centralized service; every tool call goes through the MCP client.
+- Tool loops are bounded by `AGENT_MAX_STEPS`; exhausted runs synthesize an answer from observations.
+- Tool errors are observations, not crashes. Missing tools or disabled MCP fall back to a direct answer.
 
 ### Phase 5 — Semantic cache
 
