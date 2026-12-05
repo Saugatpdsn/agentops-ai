@@ -103,6 +103,23 @@ class Settings(BaseSettings):
     semantic_cache_timeout_seconds: float = Field(default=1.5, gt=0, le=30)
     semantic_cache_prompt_version: str | None = None
 
+    # Observability (Phase 6)
+    observability_enabled: bool = False
+    observability_capture_content: bool = False
+    observability_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    otel_service_name: str = "agentops-ai"
+    otel_exporter_otlp_endpoint: str | None = None
+    otel_exporter_otlp_headers: str | None = None
+    otel_traces_sampler_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+    otel_metrics_enabled: bool = True
+    otel_metrics_export_interval_ms: int = Field(default=60_000, ge=1_000, le=3_600_000)
+    langfuse_enabled: bool = False
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_host: str = "https://cloud.langfuse.com"
+    langfuse_environment: str | None = None
+    langfuse_release: str | None = None
+
     @field_validator("log_level")
     @classmethod
     def _validate_log_level(cls, value: str) -> str:
@@ -129,6 +146,8 @@ class Settings(BaseSettings):
         "openrouter_answer_model",
         "openrouter_evaluation_model",
         "openrouter_fallback_model",
+        "langfuse_environment",
+        "langfuse_release",
         mode="before",
     )
     @classmethod
@@ -138,14 +157,40 @@ class Settings(BaseSettings):
             return stripped or None
         return value
 
-    @field_validator("openrouter_api_key", mode="before")
+    @field_validator(
+        "openrouter_api_key",
+        "langfuse_public_key",
+        "langfuse_secret_key",
+        mode="before",
+    )
     @classmethod
     def _empty_key_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value
 
-    @field_validator("openrouter_base_url", "openrouter_catalog_url", "mcp_server_api_base_url")
+    @field_validator("otel_exporter_otlp_endpoint", mode="before")
+    @classmethod
+    def _empty_endpoint_to_none(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator("otel_exporter_otlp_headers", mode="before")
+    @classmethod
+    def _empty_headers_to_none(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
+
+    @field_validator(
+        "openrouter_base_url",
+        "openrouter_catalog_url",
+        "mcp_server_api_base_url",
+        "langfuse_host",
+    )
     @classmethod
     def _validate_http_url(cls, value: str) -> str:
         normalized = value.strip().rstrip("/")
@@ -153,6 +198,13 @@ class Settings(BaseSettings):
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("URL must be an absolute http(s) URL")
         return normalized
+
+    @field_validator("otel_exporter_otlp_endpoint")
+    @classmethod
+    def _validate_optional_http_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return cls._validate_http_url(value)
 
     @field_validator("embedding_provider")
     @classmethod
@@ -238,6 +290,28 @@ class Settings(BaseSettings):
         return self.openrouter_api_key is not None and bool(
             self.openrouter_api_key.get_secret_value().strip()
         )
+
+    @property
+    def has_langfuse_credentials(self) -> bool:
+        if self.langfuse_public_key is None or self.langfuse_secret_key is None:
+            return False
+        return bool(
+            self.langfuse_public_key.get_secret_value().strip()
+            and self.langfuse_secret_key.get_secret_value().strip()
+        )
+
+    @property
+    def langfuse_configured(self) -> bool:
+        return self.langfuse_enabled and self.has_langfuse_credentials
+
+    @property
+    def observability_exporters(self) -> list[str]:
+        exporters: list[str] = []
+        if self.langfuse_configured:
+            exporters.append("langfuse")
+        if self.observability_enabled and self.otel_exporter_otlp_endpoint:
+            exporters.append("otlp")
+        return exporters
 
     @property
     def agent_model(self) -> str | None:

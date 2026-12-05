@@ -133,13 +133,13 @@ Redis Stack is required. Plain Redis lacks the RediSearch vector commands (`FT.C
 Default suite:
 
 ```text
-205 passed, 3 skipped
+221 passed, 3 skipped
 All checks passed!
 ```
 
 The three skips are opt-in live tests: real OpenRouter completion, real embedding download, and the Redis Stack cache round trip.
 
-Phase 5 adds 28 tests covering:
+Phase 5 adds 30 tests covering:
 
 - cache policy: disabled behavior, miss, hit, threshold rejection, version/context/parameter mismatches, fail-open, stats, clear, derived prompt version;
 - Redis command construction: TAG escaping, FLOAT32 encoding, KNN query filters, `FT.SEARCH` reply parsing;
@@ -234,4 +234,4 @@ Invoke-RestMethod -Method Post `
 - Analytics are process-independent counters in Redis. They reset on `POST /api/v1/cache/clear`.
 - The question is embedded twice: once for Chroma retrieval and once for the cache lookup. Both are local CPU operations, but a future optimization could reuse the retrieval vector.
 - Changing the embedding model changes vector dimensions. Use a new `SEMANTIC_CACHE_INDEX` or drop the old index; mismatched dimensions fail open rather than corrupting results.
-- Langfuse tracing, OpenTelemetry metrics, Ragas evaluations, and the Streamlit dashboard remain later phases.
+- Ragas evaluations and the Streamlit dashboard remain later phases.

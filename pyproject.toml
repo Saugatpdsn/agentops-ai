@@ -23,6 +23,11 @@ dependencies = [
     "mcp==2.3.0",
     "langgraph>=1.2,<2",
     "redis>=5,<7",
+    "langfuse>=5.3,<6",
+    # Keep below 1.46 until FastAPI's native telemetry supports its logging API.
+    "opentelemetry-api>=1.45,<1.46",
+    "opentelemetry-sdk>=1.45,<1.46",
+    "opentelemetry-exporter-otlp-proto-http>=1.45,<1.46",
 ]
 
 [project.optional-dependencies]

@@ -12,6 +12,7 @@ from typing import Any
 
 from app.core.context import reset_request_id, set_request_id
 from app.core.logging import get_logger
+from app.observability.service import ObservabilityService
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
@@ -31,8 +32,14 @@ def _resolve_request_id(scope: dict[str, Any]) -> str:
 class RequestContextMiddleware:
     """Attach a request ID, emit one access log, and echo ``X-Request-ID``."""
 
-    def __init__(self, app: Any) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        observability: ObservabilityService | None = None,
+    ) -> None:
         self.app = app
+        self._observability = observability
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
@@ -43,6 +50,19 @@ class RequestContextMiddleware:
         token = set_request_id(request_id)
         started = time.perf_counter()
         response_status = 500
+        span_context = None
+        span = None
+        if self._observability is not None and self._observability.enabled:
+            span_context = self._observability.span(
+                "http.request",
+                attributes={
+                    "http.request.method": scope.get("method"),
+                    "url.path": scope.get("path"),
+                    "request.id": request_id,
+                },
+                metadata={"request_id": request_id},
+            )
+            span = span_context.__enter__()
 
         async def send_wrapper(message: dict[str, Any]) -> None:
             nonlocal response_status
@@ -58,9 +78,21 @@ class RequestContextMiddleware:
             await send(message)
 
         try:
-            await self.app(scope, receive, send_wrapper)
+            try:
+                await self.app(scope, receive, send_wrapper)
+            except BaseException as exc:
+                if span is not None:
+                    span.record_error(exc)
+                raise
+            else:
+                if span is not None:
+                    span.set_attribute("http.response.status_code", response_status)
+                    span.set_status(response_status < 500)
         finally:
             duration_ms = round((time.perf_counter() - started) * 1000, 2)
+            trace_id = span.trace_id if span is not None else None
+            if span_context is not None:
+                span_context.__exit__(None, None, None)
             logger.info(
                 "http_request",
                 extra={
@@ -68,6 +100,7 @@ class RequestContextMiddleware:
                     "http_path": scope.get("path"),
                     "http_status": response_status,
                     "duration_ms": duration_ms,
+                    "trace_id": trace_id,
                 },
             )
             reset_request_id(token)

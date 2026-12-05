@@ -25,6 +25,7 @@ from app.core.errors import (
 from app.core.logging import get_logger
 from app.llm.service import OpenRouterLLMService
 from app.llm.types import ConversationTurn, ModelRole
+from app.observability.service import ObservabilityService
 from app.rag.chunking import chunk_text, content_hash, normalize_text
 from app.rag.embeddings import EmbeddingProvider
 from app.rag.prompts import (
@@ -59,12 +60,14 @@ class RAGService:
         embeddings: EmbeddingProvider,
         llm_service: OpenRouterLLMService,
         cache: SemanticCacheService | None = None,
+        observability: ObservabilityService | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._embeddings = embeddings
         self._llm = llm_service
         self._cache = cache
+        self._observability = observability or ObservabilityService(settings, enabled=False)
         self._ingest_lock = asyncio.Lock()
 
     @property
@@ -230,32 +233,116 @@ class RAGService:
             self._settings.rag_min_similarity if min_similarity is None else min_similarity
         )
         started = time.perf_counter()
-        hits = await self._store.search(
-            clean_query,
-            top_k=effective_top_k,
-            source=source.strip() if source else None,
-            document_ids=clean_ids or None,
-            min_similarity=threshold,
-        )
-        latency_ms = round((time.perf_counter() - started) * 1000, 2)
-        logger.info(
-            "rag_search_completed",
-            extra={
-                "query_chars": len(clean_query),
-                "top_k": effective_top_k,
-                "hits": len(hits),
-                "latency_ms": latency_ms,
+        with self._observability.span(
+            "rag.retrieval",
+            kind="retriever",
+            attributes={
+                "rag.top_k": effective_top_k,
+                "rag.query_chars": len(clean_query),
+                "rag.source_filter": bool(source),
+                "rag.document_filter_count": len(clean_ids),
+                "rag.min_similarity": threshold,
             },
-        )
-        return SearchResult(
-            query=clean_query,
-            hits=hits,
-            top_k=effective_top_k,
-            latency_ms=latency_ms,
-            embedding_model=self.embedding_model,
-        )
+            input={"query": clean_query} if self._observability.capture_content else None,
+            metadata={"embedding_model": self.embedding_model},
+        ) as span:
+            try:
+                hits = await self._store.search(
+                    clean_query,
+                    top_k=effective_top_k,
+                    source=source.strip() if source else None,
+                    document_ids=clean_ids or None,
+                    min_similarity=threshold,
+                )
+            except Exception as exc:
+                latency_ms = round((time.perf_counter() - started) * 1000, 2)
+                span.record_error(exc)
+                self._observability.record_retrieval(
+                    hits=0, top_k=effective_top_k, latency_ms=latency_ms
+                )
+                raise
+
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            span.set_attribute("rag.hits", len(hits))
+            span.set_attribute("rag.latency_ms", latency_ms)
+            span.set_output(
+                [{"chunk_id": hit.chunk.chunk_id, "score": hit.score} for hit in hits]
+            )
+            span.set_status(True)
+            self._observability.record_retrieval(
+                hits=len(hits), top_k=effective_top_k, latency_ms=latency_ms
+            )
+            logger.info(
+                "rag_search_completed",
+                extra={
+                    "query_chars": len(clean_query),
+                    "top_k": effective_top_k,
+                    "hits": len(hits),
+                    "latency_ms": latency_ms,
+                },
+            )
+            return SearchResult(
+                query=clean_query,
+                hits=hits,
+                top_k=effective_top_k,
+                latency_ms=latency_ms,
+                embedding_model=self.embedding_model,
+            )
 
     async def answer(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        source: str | None = None,
+        document_ids: Sequence[str] | None = None,
+        history: Sequence[ConversationTurn] = (),
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> RAGAnswer:
+        """Answer with retrieval, optional caching, and a grounded LLM call."""
+
+        self.assert_enabled()
+        with self._observability.span(
+            "rag.answer",
+            kind="chain",
+            attributes={
+                "rag.history_turns": len(history),
+                "rag.cache_enabled": self._cache is not None and self._cache.enabled,
+                "rag.requested_top_k": top_k,
+            },
+            input={"question": question} if self._observability.capture_content else None,
+            metadata={"embedding_model": self.embedding_model},
+        ) as span:
+            try:
+                result = await self._answer(
+                    question,
+                    top_k=top_k,
+                    source=source,
+                    document_ids=document_ids,
+                    history=history,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except Exception as exc:
+                span.record_error(exc)
+                raise
+            span.set_attribute("rag.retrieved_count", result.retrieved_count)
+            span.set_attribute("rag.citations", len(result.citations))
+            span.set_attribute("rag.grounded", result.grounded)
+            span.set_attribute("rag.latency_ms", result.total_latency_ms)
+            span.set_attribute(
+                "rag.cache_hit", bool(result.cache.hit) if result.cache else False
+            )
+            span.set_attribute(
+                "rag.cache_reason",
+                result.cache.reason if result.cache else "disabled",
+            )
+            span.set_output(result.answer)
+            span.set_status(True)
+            return result
+
+    async def _answer(
         self,
         question: str,
         *,

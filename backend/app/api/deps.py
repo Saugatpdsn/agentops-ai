@@ -13,6 +13,7 @@ from app.llm.catalog import ModelCatalog
 from app.llm.registry import ModelRegistry
 from app.llm.service import OpenRouterLLMService
 from app.mcp.client import MCPClientService
+from app.observability.service import ObservabilityService
 from app.rag.service import RAGService
 
 
@@ -48,6 +49,10 @@ def get_cache_service(request: Request) -> SemanticCacheService:
     return request.app.state.cache_service
 
 
+def get_observability_service(request: Request) -> ObservabilityService:
+    return request.app.state.observability
+
+
 SettingsDep = Annotated[Settings, Depends(get_app_settings)]
 ModelCatalogDep = Annotated[ModelCatalog, Depends(get_model_catalog)]
 ModelRegistryDep = Annotated[ModelRegistry, Depends(get_model_registry)]
@@ -56,3 +61,4 @@ RAGServiceDep = Annotated[RAGService, Depends(get_rag_service)]
 MCPServiceDep = Annotated[MCPClientService, Depends(get_mcp_service)]
 AgentServiceDep = Annotated[AgentService, Depends(get_agent_service)]
 CacheServiceDep = Annotated[SemanticCacheService, Depends(get_cache_service)]
+ObservabilityDep = Annotated[ObservabilityService, Depends(get_observability_service)]

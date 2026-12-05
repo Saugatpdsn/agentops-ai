@@ -32,6 +32,7 @@ from app.mcp.types import (
     MCPToolList,
     MCPToolResult,
 )
+from app.observability.service import ObservabilityService
 
 logger = get_logger(__name__)
 
@@ -50,6 +51,7 @@ class MCPClientService:
         registry: ModelRegistry,
         *,
         servers: list[MCPServerConfig] | None = None,
+        observability: ObservabilityService | None = None,
     ) -> None:
         self._settings = settings
         self._registry = registry
@@ -57,6 +59,7 @@ class MCPClientService:
         self._cache: MCPToolList | None = None
         self._cache_at = 0.0
         self._lock = asyncio.Lock()
+        self._observability = observability or ObservabilityService(settings, enabled=False)
 
     @property
     def enabled(self) -> bool:
@@ -164,51 +167,63 @@ class MCPClientService:
         """Discover tools from every configured server, with a short cache."""
 
         self._assert_enabled()
-        async with self._lock:
-            now = time.monotonic()
-            ttl = self._settings.mcp_tool_cache_seconds
-            if not refresh and self._cache is not None and now - self._cache_at < ttl:
-                return self._cache
+        with self._observability.span(
+            "mcp.list_tools",
+            attributes={
+                "mcp.server_count": len(self._servers),
+                "mcp.refresh": refresh,
+            },
+        ) as span:
+            async with self._lock:
+                now = time.monotonic()
+                ttl = self._settings.mcp_tool_cache_seconds
+                if not refresh and self._cache is not None and now - self._cache_at < ttl:
+                    span.set_attribute("mcp.cache_hit", True)
+                    return self._cache
 
-            outcomes = await asyncio.gather(
-                *(self._discover_server(config) for config in self._servers),
-                return_exceptions=True,
-            )
-            tools: list[MCPToolDescriptor] = []
-            statuses: list[MCPServerStatus] = []
-            for config, outcome in zip(self._servers, outcomes, strict=True):
-                if isinstance(outcome, BaseException):
-                    statuses.append(
-                        MCPServerStatus(
-                            name=config.name,
-                            description=config.description,
-                            enabled=True,
-                            connected=False,
-                            error=sanitize_provider_message(outcome),
+                span.set_attribute("mcp.cache_hit", False)
+                outcomes = await asyncio.gather(
+                    *(self._discover_server(config) for config in self._servers),
+                    return_exceptions=True,
+                )
+                tools: list[MCPToolDescriptor] = []
+                statuses: list[MCPServerStatus] = []
+                for config, outcome in zip(self._servers, outcomes, strict=True):
+                    if isinstance(outcome, BaseException):
+                        statuses.append(
+                            MCPServerStatus(
+                                name=config.name,
+                                description=config.description,
+                                enabled=True,
+                                connected=False,
+                                error=sanitize_provider_message(outcome),
+                            )
                         )
-                    )
-                    continue
-                status, discovered = outcome
-                statuses.append(status)
-                tools.extend(discovered)
+                        continue
+                    status, discovered = outcome
+                    statuses.append(status)
+                    tools.extend(discovered)
 
-            tools.sort(key=lambda tool: (tool.server, tool.name))
-            result = MCPToolList(
-                tools=tools,
-                servers=statuses,
-                discovered_at=datetime.now(UTC).isoformat(),
-            )
-            self._cache = result
-            self._cache_at = now
-            logger.info(
-                "mcp_tools_discovered",
-                extra={
-                    "servers": len(statuses),
-                    "connected": sum(1 for status in statuses if status.connected),
-                    "tools": len(tools),
-                },
-            )
-            return result
+                tools.sort(key=lambda tool: (tool.server, tool.name))
+                result = MCPToolList(
+                    tools=tools,
+                    servers=statuses,
+                    discovered_at=datetime.now(UTC).isoformat(),
+                )
+                self._cache = result
+                self._cache_at = now
+                connected = sum(1 for status in statuses if status.connected)
+                span.set_attribute("mcp.connected_servers", connected)
+                span.set_attribute("mcp.tool_count", len(tools))
+                logger.info(
+                    "mcp_tools_discovered",
+                    extra={
+                        "servers": len(statuses),
+                        "connected": connected,
+                        "tools": len(tools),
+                    },
+                )
+                return result
 
     async def _discover_server(
         self,
@@ -275,41 +290,84 @@ class MCPClientService:
         self._assert_enabled()
         config, tool_name = await self._resolve_tool(tool, server)
         started = time.perf_counter()
-        try:
-            response = await self._with_client(
-                config,
-                lambda client: client.call_tool(tool_name, arguments or {}),
-            )
-        except MCPServerError as exc:
-            raise MCPToolCallError(
-                f"MCP tool '{config.name}.{tool_name}' failed: {exc.message}",
-                details={"server": config.name, "tool": tool_name},
-            ) from exc
-
-        text = "\n".join(
-            block.text
-            for block in response.content
-            if getattr(block, "type", None) == "text" and getattr(block, "text", None)
-        )
-        latency_ms = round((time.perf_counter() - started) * 1000, 2)
-        logger.info(
-            "mcp_tool_called",
-            extra={
-                "server": config.name,
-                "tool": tool_name,
-                "is_error": response.is_error,
-                "latency_ms": latency_ms,
+        with self._observability.span(
+            "mcp.tool.call",
+            kind="tool",
+            attributes={
+                "mcp.server": config.name,
+                "mcp.tool": tool_name,
+                "mcp.tool.qualified_name": f"{config.name}.{tool_name}",
             },
-        )
-        return MCPToolResult(
-            server=config.name,
-            tool=tool_name,
-            qualified_name=f"{config.name}.{tool_name}",
-            is_error=bool(response.is_error),
-            text=text,
-            structured=response.structured_content,
-            latency_ms=latency_ms,
-        )
+            input={"arguments": arguments or {}} if self._observability.capture_content else None,
+            metadata={"server": config.name, "tool": tool_name},
+        ) as span:
+            try:
+                response = await self._with_client(
+                    config,
+                    lambda client: client.call_tool(tool_name, arguments or {}),
+                )
+            except asyncio.CancelledError:
+                raise
+            except MCPServerError as exc:
+                mapped = MCPToolCallError(
+                    f"MCP tool '{config.name}.{tool_name}' failed: {exc.message}",
+                    details={"server": config.name, "tool": tool_name},
+                )
+                span.record_error(mapped)
+                span.set_status(False, mapped.message)
+                self._observability.record_tool(
+                    server=config.name,
+                    tool=tool_name,
+                    is_error=True,
+                    latency_ms=(time.perf_counter() - started) * 1000,
+                )
+                raise mapped from exc
+            except Exception as exc:
+                span.record_error(exc)
+                span.set_status(False, str(exc))
+                self._observability.record_tool(
+                    server=config.name,
+                    tool=tool_name,
+                    is_error=True,
+                    latency_ms=(time.perf_counter() - started) * 1000,
+                )
+                raise
+
+            text = "\n".join(
+                block.text
+                for block in response.content
+                if getattr(block, "type", None) == "text" and getattr(block, "text", None)
+            )
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            is_error = bool(response.is_error)
+            span.set_attribute("mcp.is_error", is_error)
+            span.set_attribute("mcp.latency_ms", latency_ms)
+            span.set_output(text)
+            span.set_status(not is_error)
+            self._observability.record_tool(
+                server=config.name,
+                tool=tool_name,
+                is_error=is_error,
+                latency_ms=latency_ms,
+            )
+            logger.info(
+                "mcp_tool_called",
+                extra={
+                    "server": config.name,
+                    "tool": tool_name,
+                    "is_error": is_error,
+                    "latency_ms": latency_ms,
+                },
+            )
+            return MCPToolResult(
+                server=config.name,
+                tool=tool_name,
+                qualified_name=f"{config.name}.{tool_name}",
+                is_error=is_error,
+                text=text,
+                structured=response.structured_content,
+                latency_ms=latency_ms,
+            )
 
     async def _resolve_tool(
         self,

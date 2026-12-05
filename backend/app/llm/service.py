@@ -45,6 +45,7 @@ from app.llm.types import (
     ToolCall,
     ToolTurnResult,
 )
+from app.observability.service import ObservabilityService, SpanHandle
 
 logger = get_logger(__name__)
 
@@ -83,6 +84,20 @@ def _extract_text(content: Any) -> str:
                     parts.append(block["text"])
         return "".join(parts)
     return ""
+
+
+def _message_payload(messages: Sequence[BaseMessage]) -> list[dict[str, str]]:
+    """Serialize messages for optional content capture; never used by default."""
+
+    payload: list[dict[str, str]] = []
+    for message in messages:
+        payload.append(
+            {
+                "role": str(getattr(message, "type", type(message).__name__)),
+                "content": _extract_text(getattr(message, "content", "")),
+            }
+        )
+    return payload
 
 
 def _extract_tool_calls(message: Any) -> list[ToolCall]:
@@ -165,12 +180,14 @@ class OpenRouterLLMService:
         catalog: ModelCatalog,
         *,
         model_factory: ModelFactory | None = None,
+        observability: ObservabilityService | None = None,
     ) -> None:
         self._settings = settings
         self._registry = registry
         self._catalog = catalog
         self._factory = model_factory or self._build_default_model
         self._model_cache: dict[tuple[str, float | None, int | None], Any] = {}
+        self._observability = observability or ObservabilityService(settings, enabled=False)
 
     @property
     def registry(self) -> ModelRegistry:
@@ -202,6 +219,96 @@ class OpenRouterLLMService:
             max_tokens if max_tokens is not None else self._settings.openrouter_default_max_tokens
         )
         return effective_temperature, effective_max_tokens
+
+    def _llm_span(
+        self,
+        operation: str,
+        role: ModelRole,
+        spec: ModelConfig,
+        requested_model: str,
+        temperature: float | None,
+        max_tokens: int | None,
+        fallback_reason: str | None,
+        *,
+        input: Any | None = None,
+    ) -> Any:
+        return self._observability.span(
+            f"llm.{operation}",
+            kind="generation",
+            attributes={
+                "gen_ai.operation.name": operation,
+                "gen_ai.request.model": spec.model_id,
+                "gen_ai.request.temperature": temperature,
+                "gen_ai.request.max_tokens": max_tokens,
+                "llm.role": role.value,
+                "llm.requested_model": requested_model,
+                "llm.fallback": fallback_reason is not None,
+            },
+            input=input,
+            metadata={
+                "role": role.value,
+                "requested_model": requested_model,
+                "fallback_reason": fallback_reason,
+            },
+        )
+
+    def _record_llm_success(self, span: SpanHandle, result: LLMResult) -> None:
+        span.update(
+            model=result.model,
+            usage_details={
+                "input": result.usage.input_tokens,
+                "output": result.usage.output_tokens,
+                "total": result.usage.total_tokens,
+            },
+            cost_details=(
+                {"total": result.usage.cost_credits}
+                if result.usage.cost_credits is not None
+                else None
+            ),
+            metadata={
+                "provider": result.provider,
+                "finish_reason": result.finish_reason,
+                "requested_model": result.requested_model,
+                "fallback_reason": result.fallback_reason,
+            },
+        )
+        span.set_attribute("gen_ai.provider.name", result.provider)
+        span.set_attribute("gen_ai.response.finish_reasons", result.finish_reason)
+        span.set_attribute("llm.fallback_used", result.fallback_used)
+        span.set_output(result.text)
+        span.set_status(True)
+        self._observability.record_llm(
+            role=result.role.value,
+            model=result.model,
+            provider=result.provider,
+            total_tokens=result.usage.total_tokens,
+            cost_credits=result.usage.cost_credits,
+            latency_ms=result.latency_ms,
+            fallback_used=result.fallback_used,
+        )
+
+    def _record_llm_error(
+        self,
+        span: SpanHandle,
+        role: ModelRole,
+        spec: ModelConfig,
+        error: BaseException,
+        latency_ms: float,
+        fallback_reason: str | None,
+    ) -> None:
+        span.record_error(error)
+        span.set_attribute("error.code", getattr(error, "code", type(error).__name__))
+        span.set_status(False, getattr(error, "message", str(error)))
+        self._observability.record_llm(
+            role=role.value,
+            model=spec.model_id,
+            provider="openrouter",
+            total_tokens=0,
+            cost_credits=None,
+            latency_ms=latency_ms,
+            fallback_used=fallback_reason is not None,
+            status="error",
+        )
 
     def _build_default_model(
         self,
@@ -345,8 +452,59 @@ class OpenRouterLLMService:
         for index, spec in enumerate(chain):
             model = self._get_model(spec, effective_temperature, effective_max_tokens)
             handler = _CaptureHandler()
-            try:
-                response = await model.ainvoke(messages, config={"callbacks": [handler]})
+            attempt_started = time.perf_counter()
+            with self._llm_span(
+                "chat",
+                role,
+                spec,
+                requested_model,
+                effective_temperature,
+                effective_max_tokens,
+                fallback_reason,
+                input=(
+                    _message_payload(messages)
+                    if self._observability.capture_content
+                    else None
+                ),
+            ) as span:
+                try:
+                    response = await model.ainvoke(messages, config={"callbacks": [handler]})
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    mapped = classify_provider_error(exc, model_id=spec.model_id)
+                    last_error = mapped
+                    logger.warning(
+                        "llm_call_failed",
+                        extra={
+                            "role": role.value,
+                            "model": spec.model_id,
+                            "attempt": index + 1,
+                            "error_code": mapped.code,
+                            "error": mapped.message,
+                        },
+                    )
+                    self._record_llm_error(
+                        span,
+                        role,
+                        spec,
+                        mapped,
+                        (time.perf_counter() - attempt_started) * 1000,
+                        fallback_reason,
+                    )
+                    if index + 1 < len(chain) and is_fallback_eligible(mapped):
+                        fallback_reason = mapped.code
+                        logger.warning(
+                            "llm_fallback_selected",
+                            extra={
+                                "requested_model": requested_model,
+                                "fallback_model": chain[index + 1].model_id,
+                                "reason": mapped.code,
+                            },
+                        )
+                        continue
+                    raise mapped from exc
+
                 result = self._make_result(
                     text=_extract_text(getattr(response, "content", "")),
                     spec=spec,
@@ -372,34 +530,8 @@ class OpenRouterLLMService:
                         "fallback_used": result.fallback_used,
                     },
                 )
+                self._record_llm_success(span, result)
                 return result
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                mapped = classify_provider_error(exc, model_id=spec.model_id)
-                last_error = mapped
-                logger.warning(
-                    "llm_call_failed",
-                    extra={
-                        "role": role.value,
-                        "model": spec.model_id,
-                        "attempt": index + 1,
-                        "error_code": mapped.code,
-                        "error": mapped.message,
-                    },
-                )
-                if index + 1 < len(chain) and is_fallback_eligible(mapped):
-                    fallback_reason = mapped.code
-                    logger.warning(
-                        "llm_fallback_selected",
-                        extra={
-                            "requested_model": requested_model,
-                            "fallback_model": chain[index + 1].model_id,
-                            "reason": mapped.code,
-                        },
-                    )
-                    continue
-                raise mapped from exc
 
         if last_error is not None:
             raise last_error
@@ -434,88 +566,114 @@ class OpenRouterLLMService:
             usage_metadata: dict[str, Any] = {}
             response_metadata: dict[str, Any] = {}
             emitted = False
-            try:
-                async for chunk in model.astream(messages, config={"callbacks": [handler]}):
-                    text = _extract_text(getattr(chunk, "content", ""))
-                    if text:
-                        emitted = True
-                        text_parts.append(text)
-                        yield StreamEvent(type="token", text=text)
+            attempt_started = time.perf_counter()
+            with self._llm_span(
+                "stream",
+                role,
+                spec,
+                requested_model,
+                effective_temperature,
+                effective_max_tokens,
+                fallback_reason,
+                input=(
+                    _message_payload(messages)
+                    if self._observability.capture_content
+                    else None
+                ),
+            ) as span:
+                try:
+                    async for chunk in model.astream(
+                        messages, config={"callbacks": [handler]}
+                    ):
+                        text = _extract_text(getattr(chunk, "content", ""))
+                        if text:
+                            emitted = True
+                            text_parts.append(text)
+                            yield StreamEvent(type="token", text=text)
 
-                    chunk_usage = getattr(chunk, "usage_metadata", None)
-                    if chunk_usage:
-                        usage_metadata = dict(chunk_usage)
+                        chunk_usage = getattr(chunk, "usage_metadata", None)
+                        if chunk_usage:
+                            usage_metadata = dict(chunk_usage)
 
-                    chunk_metadata = getattr(chunk, "response_metadata", None)
-                    if chunk_metadata:
-                        response_metadata.update(
-                            {
-                                key: value
-                                for key, value in chunk_metadata.items()
-                                if value is not None
-                            }
-                        )
+                        chunk_metadata = getattr(chunk, "response_metadata", None)
+                        if chunk_metadata:
+                            response_metadata.update(
+                                {
+                                    key: value
+                                    for key, value in chunk_metadata.items()
+                                    if value is not None
+                                }
+                            )
 
-                result = self._make_result(
-                    text="".join(text_parts),
-                    spec=spec,
-                    handler=handler,
-                    usage_metadata=usage_metadata,
-                    response_metadata=response_metadata,
-                    latency_ms=(time.perf_counter() - overall_started) * 1000,
-                    requested_model=requested_model,
-                    fallback_reason=fallback_reason,
-                )
-                logger.info(
-                    "llm_stream_completed",
-                    extra={
-                        "role": role.value,
-                        "requested_model": requested_model,
-                        "model": result.model,
-                        "provider": result.provider,
-                        "input_tokens": result.usage.input_tokens,
-                        "output_tokens": result.usage.output_tokens,
-                        "total_tokens": result.usage.total_tokens,
-                        "cost_credits": result.usage.cost_credits,
-                        "latency_ms": result.latency_ms,
-                        "fallback_used": result.fallback_used,
-                    },
-                )
-                yield StreamEvent(type="done", result=result)
-                return
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                mapped = classify_provider_error(exc, model_id=spec.model_id)
-                last_error = mapped
-                logger.warning(
-                    "llm_stream_failed",
-                    extra={
-                        "role": role.value,
-                        "model": spec.model_id,
-                        "attempt": index + 1,
-                        "error_code": mapped.code,
-                        "error": mapped.message,
-                        "tokens_emitted": emitted,
-                    },
-                )
-                if emitted:
-                    # Once bytes have been sent we cannot safely restart with
-                    # another model without corrupting the response.
-                    yield StreamEvent(type="error", error=mapped)
-                    return
-                if index + 1 < len(chain) and is_fallback_eligible(mapped):
-                    fallback_reason = mapped.code
-                    logger.warning(
-                        "llm_fallback_selected",
+                    result = self._make_result(
+                        text="".join(text_parts),
+                        spec=spec,
+                        handler=handler,
+                        usage_metadata=usage_metadata,
+                        response_metadata=response_metadata,
+                        latency_ms=(time.perf_counter() - overall_started) * 1000,
+                        requested_model=requested_model,
+                        fallback_reason=fallback_reason,
+                    )
+                    logger.info(
+                        "llm_stream_completed",
                         extra={
+                            "role": role.value,
                             "requested_model": requested_model,
-                            "fallback_model": chain[index + 1].model_id,
-                            "reason": mapped.code,
+                            "model": result.model,
+                            "provider": result.provider,
+                            "input_tokens": result.usage.input_tokens,
+                            "output_tokens": result.usage.output_tokens,
+                            "total_tokens": result.usage.total_tokens,
+                            "cost_credits": result.usage.cost_credits,
+                            "latency_ms": result.latency_ms,
+                            "fallback_used": result.fallback_used,
                         },
                     )
-                    continue
-                raise mapped from exc
+                    self._record_llm_success(span, result)
+                    yield StreamEvent(type="done", result=result)
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    mapped = classify_provider_error(exc, model_id=spec.model_id)
+                    last_error = mapped
+                    logger.warning(
+                        "llm_stream_failed",
+                        extra={
+                            "role": role.value,
+                            "model": spec.model_id,
+                            "attempt": index + 1,
+                            "error_code": mapped.code,
+                            "error": mapped.message,
+                            "tokens_emitted": emitted,
+                        },
+                    )
+                    self._record_llm_error(
+                        span,
+                        role,
+                        spec,
+                        mapped,
+                        (time.perf_counter() - attempt_started) * 1000,
+                        fallback_reason,
+                    )
+                    if emitted:
+                        # Once bytes have been sent we cannot safely restart with
+                        # another model without corrupting the response.
+                        yield StreamEvent(type="error", error=mapped)
+                        return
+                    if index + 1 < len(chain) and is_fallback_eligible(mapped):
+                        fallback_reason = mapped.code
+                        logger.warning(
+                            "llm_fallback_selected",
+                            extra={
+                                "requested_model": requested_model,
+                                "fallback_model": chain[index + 1].model_id,
+                                "reason": mapped.code,
+                            },
+                        )
+                        continue
+                    raise mapped from exc
 
         if last_error is not None:
             raise last_error
@@ -572,66 +730,93 @@ class OpenRouterLLMService:
 
             model = self._get_model(spec, effective_temperature, effective_max_tokens)
             handler = _CaptureHandler()
-            try:
-                bound = model.bind_tools(
-                    list(tools),
-                    tool_choice=tool_choice,
-                    parallel_tool_calls=parallel_tool_calls,
+            attempt_started = time.perf_counter()
+            with self._llm_span(
+                "chat_with_tools",
+                role,
+                spec,
+                requested_model,
+                effective_temperature,
+                effective_max_tokens,
+                fallback_reason,
+                input=(
+                    _message_payload(messages)
+                    if self._observability.capture_content
+                    else None
+                ),
+            ) as span:
+                try:
+                    bound = model.bind_tools(
+                        list(tools),
+                        tool_choice=tool_choice,
+                        parallel_tool_calls=parallel_tool_calls,
+                    )
+                    response = await bound.ainvoke(
+                        messages, config={"callbacks": [handler]}
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    mapped = classify_provider_error(exc, model_id=spec.model_id)
+                    last_error = mapped
+                    logger.warning(
+                        "llm_tool_turn_failed",
+                        extra={
+                            "role": role.value,
+                            "model": spec.model_id,
+                            "attempt": index + 1,
+                            "error_code": mapped.code,
+                            "error": mapped.message,
+                        },
+                    )
+                    self._record_llm_error(
+                        span,
+                        role,
+                        spec,
+                        mapped,
+                        (time.perf_counter() - attempt_started) * 1000,
+                        fallback_reason,
+                    )
+                    if index + 1 < len(chain) and is_fallback_eligible(mapped):
+                        fallback_reason = mapped.code
+                        continue
+                    raise mapped from exc
+
+                result = self._make_result(
+                    text=_extract_text(getattr(response, "content", "")),
+                    spec=spec,
+                    handler=handler,
+                    usage_metadata=getattr(response, "usage_metadata", None),
+                    response_metadata=getattr(response, "response_metadata", None),
+                    latency_ms=(time.perf_counter() - overall_started) * 1000,
+                    requested_model=requested_model,
+                    fallback_reason=fallback_reason,
                 )
-                response = await bound.ainvoke(messages, config={"callbacks": [handler]})
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                mapped = classify_provider_error(exc, model_id=spec.model_id)
-                last_error = mapped
-                logger.warning(
-                    "llm_tool_turn_failed",
+                tool_calls = _extract_tool_calls(response)
+                logger.info(
+                    "llm_tool_turn_completed",
                     extra={
                         "role": role.value,
-                        "model": spec.model_id,
-                        "attempt": index + 1,
-                        "error_code": mapped.code,
-                        "error": mapped.message,
+                        "requested_model": requested_model,
+                        "model": result.model,
+                        "provider": result.provider,
+                        "tool_calls": len(tool_calls),
+                        "input_tokens": result.usage.input_tokens,
+                        "output_tokens": result.usage.output_tokens,
+                        "total_tokens": result.usage.total_tokens,
+                        "cost_credits": result.usage.cost_credits,
+                        "latency_ms": result.latency_ms,
+                        "fallback_used": result.fallback_used,
                     },
                 )
-                if index + 1 < len(chain) and is_fallback_eligible(mapped):
-                    fallback_reason = mapped.code
-                    continue
-                raise mapped from exc
-
-            result = self._make_result(
-                text=_extract_text(getattr(response, "content", "")),
-                spec=spec,
-                handler=handler,
-                usage_metadata=getattr(response, "usage_metadata", None),
-                response_metadata=getattr(response, "response_metadata", None),
-                latency_ms=(time.perf_counter() - overall_started) * 1000,
-                requested_model=requested_model,
-                fallback_reason=fallback_reason,
-            )
-            tool_calls = _extract_tool_calls(response)
-            logger.info(
-                "llm_tool_turn_completed",
-                extra={
-                    "role": role.value,
-                    "requested_model": requested_model,
-                    "model": result.model,
-                    "provider": result.provider,
-                    "tool_calls": len(tool_calls),
-                    "input_tokens": result.usage.input_tokens,
-                    "output_tokens": result.usage.output_tokens,
-                    "total_tokens": result.usage.total_tokens,
-                    "cost_credits": result.usage.cost_credits,
-                    "latency_ms": result.latency_ms,
-                    "fallback_used": result.fallback_used,
-                },
-            )
-            return ToolTurnResult(
-                text=result.text,
-                tool_calls=tool_calls,
-                llm=result,
-                message=response,
-            )
+                self._record_llm_success(span, result)
+                span.set_attribute("llm.tool_calls", len(tool_calls))
+                return ToolTurnResult(
+                    text=result.text,
+                    tool_calls=tool_calls,
+                    llm=result,
+                    message=response,
+                )
 
         if last_error is not None:
             raise last_error
@@ -689,36 +874,63 @@ class OpenRouterLLMService:
             model = self._get_model(spec, effective_temperature, effective_max_tokens)
             handler = _CaptureHandler()
             runnable = model.with_structured_output(schema, method=method, include_raw=True)
-            try:
-                raw = await runnable.ainvoke(messages, config={"callbacks": [handler]})
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                mapped = classify_provider_error(exc, model_id=spec.model_id)
-                last_error = mapped
-                if index + 1 < len(chain) and is_fallback_eligible(mapped):
-                    fallback_reason = mapped.code
-                    continue
-                raise mapped from exc
+            attempt_started = time.perf_counter()
+            with self._llm_span(
+                "structured",
+                role,
+                spec,
+                requested_model,
+                effective_temperature,
+                effective_max_tokens,
+                fallback_reason,
+                input=(
+                    _message_payload(messages)
+                    if self._observability.capture_content
+                    else None
+                ),
+            ) as span:
+                try:
+                    raw = await runnable.ainvoke(
+                        messages, config={"callbacks": [handler]}
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    mapped = classify_provider_error(exc, model_id=spec.model_id)
+                    last_error = mapped
+                    self._record_llm_error(
+                        span,
+                        role,
+                        spec,
+                        mapped,
+                        (time.perf_counter() - attempt_started) * 1000,
+                        fallback_reason,
+                    )
+                    if index + 1 < len(chain) and is_fallback_eligible(mapped):
+                        fallback_reason = mapped.code
+                        continue
+                    raise mapped from exc
 
-            if isinstance(raw, Mapping) and "raw" in raw:
-                message_obj = raw.get("raw")
-                parsed = raw.get("parsed")
-            else:
-                message_obj = raw
-                parsed = raw
+                if isinstance(raw, Mapping) and "raw" in raw:
+                    message_obj = raw.get("raw")
+                    parsed = raw.get("parsed")
+                else:
+                    message_obj = raw
+                    parsed = raw
 
-            result = self._make_result(
-                text=_extract_text(getattr(message_obj, "content", "")),
-                spec=spec,
-                handler=handler,
-                usage_metadata=getattr(message_obj, "usage_metadata", None),
-                response_metadata=getattr(message_obj, "response_metadata", None),
-                latency_ms=(time.perf_counter() - overall_started) * 1000,
-                requested_model=requested_model,
-                fallback_reason=fallback_reason,
-            )
-            return StructuredResult(value=parsed, llm=result)
+                result = self._make_result(
+                    text=_extract_text(getattr(message_obj, "content", "")),
+                    spec=spec,
+                    handler=handler,
+                    usage_metadata=getattr(message_obj, "usage_metadata", None),
+                    response_metadata=getattr(message_obj, "response_metadata", None),
+                    latency_ms=(time.perf_counter() - overall_started) * 1000,
+                    requested_model=requested_model,
+                    fallback_reason=fallback_reason,
+                )
+                self._record_llm_success(span, result)
+                span.set_attribute("llm.structured.method", method)
+                return StructuredResult(value=parsed, llm=result)
 
         if last_error is not None:
             raise last_error

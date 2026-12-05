@@ -370,6 +370,16 @@ class CacheInfo(BaseModel):
     prompt_version: str
 
 
+class ObservabilityInfo(BaseModel):
+    enabled: bool
+    langfuse_enabled: bool
+    opentelemetry_enabled: bool
+    service_name: str
+    sample_ratio: float
+    capture_content: bool
+    exporters: list[str] = Field(default_factory=list)
+
+
 class MCPServerResponse(BaseModel):
     name: str
     description: str
@@ -450,4 +460,5 @@ class InfoResponse(BaseModel):
     mcp: MCPInfo
     agent: AgentInfo
     cache: CacheInfo
+    observability: ObservabilityInfo
     features: FeatureFlags

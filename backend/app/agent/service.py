@@ -44,6 +44,7 @@ from app.llm.types import (
 )
 from app.mcp.client import MCPClientService
 from app.mcp.types import MCPToolDescriptor
+from app.observability.service import ObservabilityService
 
 logger = get_logger(__name__)
 
@@ -93,10 +94,13 @@ class AgentService:
         settings: Settings,
         llm_service: OpenRouterLLMService,
         mcp_service: MCPClientService,
+        *,
+        observability: ObservabilityService | None = None,
     ) -> None:
         self._settings = settings
         self._llm = llm_service
         self._mcp = mcp_service
+        self._observability = observability or ObservabilityService(settings, enabled=False)
         self._graph = self._build_graph()
 
     @property
@@ -119,6 +123,56 @@ class AgentService:
         return builder.compile()
 
     async def run(
+        self,
+        question: str,
+        *,
+        system: str | None = None,
+        history: Sequence[ConversationTurn] = (),
+        use_tools: bool = True,
+        max_steps: int | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> AgentRunResult:
+        """Answer a question, optionally using discovered MCP tools."""
+
+        effective_max_steps = min(
+            max_steps if max_steps is not None else self._settings.agent_max_steps,
+            self._settings.agent_max_steps,
+        )
+        with self._observability.span(
+            "agent.run",
+            kind="agent",
+            attributes={
+                "agent.use_tools": use_tools,
+                "agent.max_steps": effective_max_steps,
+                "agent.history_turns": len(history),
+            },
+            input={"question": question} if self._observability.capture_content else None,
+            metadata={"max_steps": effective_max_steps, "use_tools": use_tools},
+        ) as span:
+            try:
+                result = await self._run(
+                    question,
+                    system=system,
+                    history=history,
+                    use_tools=use_tools,
+                    max_steps=max_steps,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except Exception as exc:
+                span.record_error(exc)
+                raise
+            span.set_attribute("agent.stopped_reason", result.stopped_reason)
+            span.set_attribute("agent.steps", result.steps)
+            span.set_attribute("agent.tool_calls", len(result.tool_calls))
+            span.set_attribute("agent.model_calls", result.model_calls)
+            span.set_attribute("agent.latency_ms", result.total_latency_ms)
+            span.set_output(result.answer)
+            span.set_status(True)
+            return result
+
+    async def _run(
         self,
         question: str,
         *,

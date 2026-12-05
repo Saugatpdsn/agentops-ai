@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Query
 
-from app.api.deps import ModelRegistryDep, SettingsDep
+from app.api.deps import ModelRegistryDep, ObservabilityDep, SettingsDep
 from app.rag.prompts import rag_prompt_version
 from app.schemas import (
     AgentInfo,
@@ -14,6 +14,7 @@ from app.schemas import (
     LLMInfo,
     MCPInfo,
     ModelListResponse,
+    ObservabilityInfo,
     RAGInfo,
 )
 from app.schemas.mappers import model_list_response
@@ -22,7 +23,7 @@ router = APIRouter(tags=["system"])
 
 
 @router.get("/info", response_model=InfoResponse)
-async def info(settings: SettingsDep) -> InfoResponse:
+async def info(settings: SettingsDep, observability: ObservabilityDep) -> InfoResponse:
     mcp_servers: list[str] = []
     if settings.mcp_enabled:
         if settings.mcp_knowledge_enabled:
@@ -72,11 +73,22 @@ async def info(settings: SettingsDep) -> InfoResponse:
                 settings.semantic_cache_prompt_version or rag_prompt_version()
             ),
         ),
+        observability=ObservabilityInfo(
+            enabled=observability.enabled,
+            langfuse_enabled=observability.langfuse_enabled,
+            opentelemetry_enabled=observability.otel_enabled,
+            service_name=observability.service_name,
+            sample_ratio=observability.sample_ratio,
+            capture_content=observability.capture_content,
+            exporters=observability.exporters,
+        ),
         features=FeatureFlags(
             rag=settings.rag_enabled,
             mcp=settings.mcp_enabled,
             langgraph_agent=settings.agent_enabled,
             semantic_cache=settings.semantic_cache_enabled,
+            langfuse=observability.langfuse_enabled,
+            opentelemetry=observability.otel_enabled,
         ),
     )
 

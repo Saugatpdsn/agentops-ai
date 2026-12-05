@@ -1,6 +1,6 @@
 # AgentOps AI — Architecture
 
-This document describes the target system and the boundaries that Phases 1–5 establish. It separates what is implemented from what is planned so the repository never implies capabilities that do not exist yet.
+This document describes the target system and the boundaries that Phases 1–6 establish. It separates what is implemented from what is planned so the repository never implies capabilities that do not exist yet.
 
 ---
 
@@ -64,7 +64,7 @@ PostgreSQL (Phase 9) stores documents, sessions, eval runs
 | MCP servers | Knowledge search and research tools exposed over MCP | 3 (implemented) |
 | LangGraph agent | Stateful tool selection and orchestration | 4 (implemented) |
 | Semantic cache | Embedding-similarity cache with TTL and version keys | 5 (implemented) |
-| Observability | Langfuse traces and OpenTelemetry spans/metrics | 6 |
+| Observability | Langfuse traces and OpenTelemetry spans/metrics | 6 (implemented) |
 | Evaluations | Ragas and custom metrics, datasets, regression gates | 7 |
 | Persistence | PostgreSQL + Alembic for durable records | 9 |
 | Runtime | Docker Compose for API, dashboard, Redis Stack, Postgres, optional Langfuse | 9 |
@@ -415,11 +415,16 @@ A raw ASGI middleware assigns a request ID, stores it in a context variable, and
 - Hits, misses, stores, errors, entries, and hit rate are exposed through `/api/v1/cache/stats`.
 - Cache state is per-index; `POST /api/v1/cache/clear` removes entries and resets counters.
 
-### Phase 6 — Observability
+### Phase 6 — Observability (implemented)
 
-- Langfuse traces for LLM calls, tool calls, retrieval, and cache decisions.
-- OpenTelemetry spans and metrics for the API and background work.
-- Request IDs correlate logs, traces, and evaluation records.
+- One optional observability service in `backend/app/observability/` is injected into the LLM gateway, MCP client, RAG service, semantic cache, agent, and HTTP middleware. It is disabled by default and fail-open.
+- A single OpenTelemetry `TracerProvider` feeds the Langfuse exporter and an optional OTLP/HTTP exporter, so both backends see the same trace tree.
+- Langfuse observations cover LLM generations, tool calls, retrieval, cache decisions, answer chains, and agent runs.
+- OpenTelemetry spans cover `http.request` plus every service operation; OTLP metrics cover LLM calls/tokens/cost/latency, tool calls/latency, retrieval, and cache decisions.
+- `X-Request-ID` is echoed on responses, propagated into child spans as `request.id`, and written to logs. Access logs also include the OpenTelemetry trace ID.
+- Prompts, answers, tool arguments, tool output, and document text are not exported unless `OBSERVABILITY_CAPTURE_CONTENT=true`.
+- `/api/v1/info` reports observability configuration and honest Langfuse/OTLP feature flags without exposing credentials.
+- The default test suite uses in-memory span exporters and metric readers, so no Langfuse account or collector is required.
 
 ### Phase 7 — Evaluations
 
@@ -457,5 +462,6 @@ A raw ASGI middleware assigns a request ID, stores it in a context variable, and
 | Retrieval quality | Configurable chunking, top-k, and similarity threshold; Phase 7 evals will measure faithfulness and recall. |
 | Single-process ingestion lock | Ingestion is serialized in-process; multi-worker deployment would need an external lock or queue. |
 | Redis vector search | Require Redis Stack, not plain Redis. |
+| Observability backend outage | Optional exporters are fail-open; requests continue with logs only. Content capture is off by default. |
 | Cost unit confusion | Report `cost_credits` and `cost_source`; no USD conversion. |
 | No auth in Phase 1 | Local-only use; add auth before exposing the API. |

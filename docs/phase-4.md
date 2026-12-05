@@ -193,4 +193,4 @@ Invoke-RestMethod -Method Post `
 - Live tool selection depends on an `OPENROUTER_API_KEY` and a model whose catalog entry advertises tool calling. Without them the agent still answers directly, but it cannot demonstrate tool use.
 - The graph is intentionally single-agent. There is no planner/worker split, parallel tool execution, or human-in-the-loop checkpoint yet.
 - Conversation state is per request; there is no durable LangGraph checkpointer. Persistence arrives with later infrastructure phases.
-- Redis semantic caching, Langfuse tracing, OpenTelemetry metrics, Ragas evaluations, and the Streamlit dashboard are still later phases.
+- Redis semantic caching, Langfuse tracing, and OpenTelemetry metrics were added in Phases 5 and 6. Ragas evaluations and the Streamlit dashboard are still later phases.

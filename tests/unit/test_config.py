@@ -199,3 +199,51 @@ def test_empty_cache_prompt_version_becomes_none() -> None:
     settings = Settings(_env_file=None, semantic_cache_prompt_version="   ")
 
     assert settings.semantic_cache_prompt_version is None
+
+
+def test_observability_defaults_are_safe() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.observability_enabled is False
+    assert settings.observability_capture_content is False
+    assert settings.langfuse_enabled is False
+    assert settings.langfuse_configured is False
+    assert settings.observability_exporters == []
+
+
+def test_langfuse_requires_both_credentials() -> None:
+    partial = Settings(
+        _env_file=None,
+        observability_enabled=True,
+        langfuse_enabled=True,
+        langfuse_public_key="pk-test",
+    )
+    assert partial.has_langfuse_credentials is False
+    assert partial.langfuse_configured is False
+    assert partial.observability_exporters == []
+
+    complete = Settings(
+        _env_file=None,
+        observability_enabled=True,
+        langfuse_enabled=True,
+        langfuse_public_key="pk-test",
+        langfuse_secret_key="sk-test",
+    )
+    assert complete.has_langfuse_credentials is True
+    assert complete.langfuse_configured is True
+    assert complete.observability_exporters == ["langfuse"]
+
+
+def test_observability_exporters_include_otlp_when_configured() -> None:
+    settings = Settings(
+        _env_file=None,
+        observability_enabled=True,
+        otel_exporter_otlp_endpoint="http://localhost:4318",
+    )
+
+    assert settings.observability_exporters == ["otlp"]
+
+
+def test_invalid_otel_endpoint_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, otel_exporter_otlp_endpoint="not-a-url")

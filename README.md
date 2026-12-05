@@ -2,9 +2,9 @@
 
 AgentOps AI is an AI engineering portfolio project that will combine **MCP tool use, LLM observability, evaluations, RAG, and semantic caching** into one integrated knowledge assistant.
 
-This repository currently contains **Phase 1 (the centralized OpenRouter LLM gateway), Phase 2 (local document RAG with citations), Phase 3 (MCP client plus knowledge and research tool servers), Phase 4 (a bounded LangGraph agent that orchestrates those tools), and Phase 5 (a Redis semantic cache for grounded answers)**. Later phases add Langfuse/OpenTelemetry, Ragas evaluations, the Streamlit dashboard, PostgreSQL, and Docker Compose.
+This repository currently contains **Phase 1 (the centralized OpenRouter LLM gateway), Phase 2 (local document RAG with citations), Phase 3 (MCP client plus knowledge and research tool servers), Phase 4 (a bounded LangGraph agent that orchestrates those tools), Phase 5 (a Redis semantic cache for grounded answers), and Phase 6 (optional Langfuse and OpenTelemetry tracing and metrics)**. Later phases add Ragas evaluations, the Streamlit dashboard, PostgreSQL, and Docker Compose.
 
-> Phases 1–5 are real, runnable, and tested. The roadmap and current limitations are listed below.
+> Phases 1–6 are real, runnable, and tested. The roadmap and current limitations are listed below.
 
 ---
 
@@ -92,7 +92,19 @@ Implemented and verified:
 - Optional readiness check for Redis when the cache is enabled.
 - Real end-to-end smoke test: FastEmbed → ChromaDB retrieval → Redis Stack KNN → cached answer with one LLM call across two identical queries.
 
-Not implemented yet (later phases): Langfuse, OpenTelemetry, Ragas evaluations, Streamlit dashboard, PostgreSQL/Alembic, Docker Compose.
+### Phase 6 — Langfuse + OpenTelemetry observability
+
+Implemented and tested:
+
+- One optional observability layer shared by the API, LLM gateway, MCP client, RAG service, semantic cache, and agent.
+- Langfuse observations for LLM generations, tool calls, retrieval, cache decisions, chains, and agent runs.
+- OpenTelemetry spans for HTTP requests and every service operation, using a single `TracerProvider` shared with Langfuse.
+- Optional OTLP/HTTP trace and metric export, plus in-process metrics for LLM tokens/cost/latency, tool calls, retrieval, and cache hits.
+- Request-ID correlation: every request gets `X-Request-ID`, child spans carry `request.id`, and access logs include the trace ID.
+- Content capture is off by default, so prompts, answers, document text, tool arguments, and tool output are not exported unless explicitly enabled.
+- Fail-open behavior: missing credentials, an unavailable collector, or SDK initialization errors never break an API request. The default suite needs no Langfuse account or collector.
+
+Not implemented yet (later phases): Ragas evaluations, Streamlit dashboard, PostgreSQL/Alembic, Docker Compose.
 
 ---
 
@@ -282,14 +294,36 @@ Invoke-RestMethod -Method Post http://localhost:8000/api/v1/cache/clear
 
 The cache fails open: if Redis is unavailable, RAG answers continue uncached. `GET /health/ready` reports a failed `semantic_cache` check only when the cache is enabled.
 
-### 9. Run tests and lint
+### 9. Enable observability (optional)
+
+Observability is disabled by default. To export to Langfuse, set:
+
+```dotenv
+OBSERVABILITY_ENABLED=true
+LANGFUSE_ENABLED=true
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+```
+
+To send OpenTelemetry traces and metrics to any OTLP/HTTP collector, set:
+
+```dotenv
+OBSERVABILITY_ENABLED=true
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+```
+
+The base URL is normalized to `/v1/traces` and `/v1/metrics`. Optional headers use comma-separated `key=value` pairs in `OTEL_EXPORTER_OTLP_HEADERS`. `GET /api/v1/info` reports the active exporters without exposing credentials.
+
+Prompts and outputs are **not** captured by default. Set `OBSERVABILITY_CAPTURE_CONTENT=true` only when the trace backend is approved to store that content.
+
+### 10. Run tests and lint
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
 .\.venv\Scripts\python.exe -m ruff check backend tests
 ```
 
-Expected: **205 passed, 3 skipped**. The skipped tests are opt-in live tests (OpenRouter completion, real embedding download, and Redis Stack cache).
+Expected: **221 passed, 3 skipped**. The skipped tests are opt-in live tests (OpenRouter completion, real embedding download, and Redis Stack cache). No Langfuse or OTLP collector is required.
 
 ---
 
@@ -360,8 +394,23 @@ All settings are environment variables, loaded from `.env` when present.
 | `SEMANTIC_CACHE_SIMILARITY_THRESHOLD` | No | `0.95` | Minimum cosine similarity for a hit. |
 | `SEMANTIC_CACHE_TIMEOUT_SECONDS` | No | `1.5` | Redis connect/command timeout. |
 | `SEMANTIC_CACHE_PROMPT_VERSION` | No | derived | Optional override; empty derives from the grounded prompt text. |
+| `OBSERVABILITY_ENABLED` | No | `false` | Enable tracing and metrics. |
+| `OBSERVABILITY_CAPTURE_CONTENT` | No | `false` | Include prompts, answers, tool input, and tool output in spans. |
+| `OBSERVABILITY_TIMEOUT_SECONDS` | No | `5` | Exporter timeout. |
+| `OTEL_SERVICE_NAME` | No | `agentops-ai` | OpenTelemetry resource service name. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | No | unset | OTLP/HTTP base URL; enables trace and metric export. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | No | unset | Comma-separated `key=value` exporter headers. |
+| `OTEL_TRACES_SAMPLER_RATIO` | No | `1.0` | Parent-based trace sampling ratio. |
+| `OTEL_METRICS_ENABLED` | No | `true` | Create metric instruments when OTLP is configured. |
+| `OTEL_METRICS_EXPORT_INTERVAL_MS` | No | `60000` | OTLP metric export interval. |
+| `LANGFUSE_ENABLED` | No | `false` | Enable the Langfuse exporter. Requires both keys. |
+| `LANGFUSE_PUBLIC_KEY` | No | unset | Langfuse public key. Held as `SecretStr`. |
+| `LANGFUSE_SECRET_KEY` | No | unset | Langfuse secret key. Held as `SecretStr`. |
+| `LANGFUSE_HOST` | No | `https://cloud.langfuse.com` | Langfuse host (cloud or self-hosted). |
+| `LANGFUSE_ENVIRONMENT` | No | `ENVIRONMENT` | Optional Langfuse environment override. |
+| `LANGFUSE_RELEASE` | No | `APP_VERSION` | Optional Langfuse release override. |
 
-Later-phase variables (`DATABASE_URL`, Langfuse keys) are present in `.env.example` with comments and are not consumed yet.
+`DATABASE_URL` remains a later-phase setting and is not consumed yet.
 
 ---
 
@@ -713,18 +762,63 @@ API keys and bearer tokens are redacted from provider error messages before logg
 
 ## Observability
 
-The correlation foundation covers Phases 1–3:
+Phase 6 adds optional Langfuse and OpenTelemetry instrumentation on top of the existing structured logs. The integration is centralized in `backend/app/observability/` and is disabled by default.
 
-- Every request gets an `X-Request-ID` (caller-supplied or generated).
-- The request ID is propagated through a context variable into service logs.
+### Correlation
+
+- Every request gets an `X-Request-ID` (caller-supplied or generated) and echoes it in the response.
+- The request ID is propagated through a context variable into service logs and every child span as `request.id`.
+- Access logs include the OpenTelemetry `trace_id`, so a log line can be joined to the full trace.
+- The LLM result carries the same request ID for later evaluation records.
 - Logs are one JSON object per line on stdout with timestamp, level, logger, message, request ID, and request metadata.
-- Tokens, cost, latency, model, fallback state, and errors are logged per LLM call.
-- RAG logs ingestion (document, chunk count, characters, replacement, embedding model), retrieval (query length, top-k, hits, latency), and answers (retrieved count, prompt sources, citations, grounded, model, tokens, cost, latency).
-- MCP logs discovery (servers, connected count, tools), tool calls (server, tool, error flag, latency), server timeouts, and server failures.
-- Agent logs completed runs (stopped reason, steps, tool calls/errors, model calls, tokens, cost, latency), tool executions, and no-tool fallbacks.
-- Prompts, completions, document text, fetched page text, headers, and keys are **not** logged.
 
-Langfuse and OpenTelemetry spans are Phase 6. The current `GET /api/v1/info` feature flags explicitly report them as disabled.
+### Span tree
+
+When enabled, the API request span is the parent of the service spans created during that request:
+
+```text
+http.request
+├── llm.chat | llm.stream | llm.chat_with_tools | llm.structured   (generation)
+├── agent.run                                                      (agent)
+│   ├── llm.chat_with_tools
+│   └── mcp.tool.call                                              (tool)
+├── rag.answer                                                     (chain)
+│   ├── rag.retrieval                                              (retriever)
+│   ├── cache.lookup
+│   └── cache.store
+└── mcp.list_tools
+```
+
+LLM spans record requested and actual model, provider, temperature, max tokens, token usage, provider-reported cost, finish reason, fallback state, latency, and status. Tool spans record server, tool, error status, and latency. Retrieval spans record filters, hit count, and latency. Cache spans record namespace, hit/miss reason, similarity, and latency.
+
+### Metrics
+
+OpenTelemetry metrics are created when `OBSERVABILITY_ENABLED=true` and an OTLP endpoint is configured:
+
+| Metric | Type | Purpose |
+|---|---|---|
+| `agentops.llm.calls` | counter | Calls by role, model, provider, status, fallback state. |
+| `agentops.llm.tokens` | counter | Total tokens. |
+| `agentops.llm.cost` | counter | Provider-reported cost credits. |
+| `agentops.llm.latency_ms` | histogram | LLM latency. |
+| `agentops.tool.calls` | counter | MCP tool calls and error state. |
+| `agentops.tool.latency_ms` | histogram | MCP tool latency. |
+| `agentops.retrieval.calls` | counter | RAG retrieval calls. |
+| `agentops.retrieval.hits` | histogram | Chunks returned per retrieval. |
+| `agentops.retrieval.latency_ms` | histogram | Retrieval latency. |
+| `agentops.cache.lookups` | counter | Cache lookups by hit/reason. |
+| `agentops.cache.hits` | counter | Cache hits. |
+| `agentops.cache.latency_ms` | histogram | Cache lookup latency. |
+
+### Langfuse and OTLP
+
+- Langfuse uses the official SDK and the same `TracerProvider` as the OTel spans, so a trace appears as one tree in both backends.
+- Langfuse observations use the semantic types `generation`, `tool`, `retriever`, `chain`, and `agent`.
+- The optional OTLP/HTTP exporter is attached to the same provider. Metrics use a periodic reader.
+- Initialization and shutdown are best effort. Bad credentials, an unreachable collector, or a missing exporter package degrade to logging-only behavior instead of failing startup.
+- Prompts, completions, document text, fetched page text, tool arguments, headers, and keys are **not** captured by default. `OBSERVABILITY_CAPTURE_CONTENT=true` is the explicit opt-in.
+
+`GET /api/v1/info` reports `observability` configuration (`enabled`, `langfuse_enabled`, `opentelemetry_enabled`, `service_name`, `sample_ratio`, `capture_content`, and `exporters`) and sets `features.langfuse` / `features.opentelemetry` from the active service state. Keys are never returned.
 
 ---
 
@@ -748,6 +842,10 @@ agentops-ai/
 │       ├── agent/
 │       │   ├── service.py
 │       │   └── types.py
+│       ├── cache/
+│       │   ├── redis_store.py
+│       │   ├── service.py
+│       │   └── types.py
 │       ├── core/
 │       │   ├── config.py
 │       │   ├── context.py
@@ -766,6 +864,9 @@ agentops-ai/
 │       │   │   ├── knowledge_server.py
 │       │   │   └── research_server.py
 │       │   └── types.py
+│       ├── observability/
+│       │   ├── __init__.py
+│       │   └── service.py
 │       ├── rag/
 │       │   ├── chunking.py
 │       │   ├── embeddings.py
@@ -782,13 +883,16 @@ agentops-ai/
 │   ├── integration/
 │   │   ├── test_agent_api.py
 │   │   ├── test_api.py
+│   │   ├── test_cache_api.py
 │   │   ├── test_chroma_store.py
 │   │   ├── test_knowledge_api.py
 │   │   ├── test_mcp_api.py
 │   │   ├── test_mcp_service.py
+│   │   ├── test_rag_cache.py
 │   │   └── test_rag_service.py
 │   ├── unit/
 │   │   ├── test_agent_service.py
+│   │   ├── test_cache_redis_store.py
 │   │   ├── test_catalog.py
 │   │   ├── test_chunking.py
 │   │   ├── test_config.py
@@ -796,12 +900,15 @@ agentops-ai/
 │   │   ├── test_loaders.py
 │   │   ├── test_mcp_knowledge.py
 │   │   ├── test_mcp_research.py
+│   │   ├── test_observability.py
 │   │   ├── test_prompts.py
 │   │   ├── test_registry.py
+│   │   ├── test_semantic_cache.py
 │   │   └── test_service.py
 │   ├── live/
 │   │   ├── test_embeddings_live.py
-│   │   └── test_openrouter_live.py
+│   │   ├── test_openrouter_live.py
+│   │   └── test_redis_cache_live.py
 │   ├── fakes.py
 │   └── conftest.py
 ├── docs/
@@ -809,7 +916,9 @@ agentops-ai/
 │   ├── phase-1.md
 │   ├── phase-2.md
 │   ├── phase-3.md
-│   └── phase-4.md
+│   ├── phase-4.md
+│   ├── phase-5.md
+│   └── phase-6.md
 ├── data/                       # local Chroma + embedding cache (gitignored)
 ├── .env.example
 ├── .gitattributes
@@ -828,6 +937,8 @@ The default suite uses mocks and fake embeddings, and makes **no real API calls 
 - Phase 2: text normalization, chunk bounds/overlap/offsets, loader decoding and PDF handling, prompt budgeting and citation extraction, real Chroma persistence with fake embeddings, idempotent ingestion, source replacement, retrieval filters, grounded/no-evidence answers, document lifecycle, upload APIs, RAG-disabled behavior, and readiness.
 - Phase 3: research URL validation and private-host blocking, HTML extraction and truncation, knowledge server API-error mapping, real stdio MCP discovery, tool caching/refresh, real tool invocation and error propagation, disabled/unknown-tool behavior, catalog-gated bindability, MCP API responses, and configuration validation.
 - Phase 4: LangGraph tool-call/final-answer flow, MCP tool argument forwarding, tool-error observations, step-limit synthesis, direct-answer fallback when tools are absent or disabled, bindability refusal, agent-disabled behavior, agent API response shape, validation errors, and aggregated usage/trace metadata.
+- Phase 5: cache policy (disabled, miss, hit, threshold, version/context/parameter matching, fail-open), Redis command construction and replies, RAG cache integration, history bypass, cache API, readiness, and cache metadata.
+- Phase 6: disabled/no-op behavior, in-memory span and metric collection, content-capture privacy, LLM/agent/RAG/cache/MCP instrumentation, request-ID and trace-ID correlation, configuration validation, and `/api/v1/info` reporting.
 
 ### Live smoke tests
 
@@ -866,6 +977,11 @@ In this environment, the public model catalog was verified live, and the real Fa
   - `numpy 2.5.5`
   - `mcp 2.3.0`
   - `langgraph 1.2.25`
+  - `redis 6.4.0`
+  - `langfuse 5.3.0`
+  - `opentelemetry-api 1.45.3`
+  - `opentelemetry-sdk 1.45.3`
+  - `opentelemetry-exporter-otlp-proto-http 1.45.3`
 - `langchain-openrouter` is classified as **Beta** upstream. It is pinned exactly to `0.3.0` so future releases do not change behavior silently.
 - `langchain-openrouter 0.3.0` requires `langchain-core >= 1.8.3` and `openrouter >= 0.9.2`. `langgraph 1.2.25` was verified against the installed `langchain-core 1.8.5`; Ragas must still be checked against this LangChain 1.x line before Phase 7.
 - OpenRouter's current Chat Completions API returns usage and cost automatically. The deprecated `usage`/`stream_options` request parameters are intentionally not sent.
@@ -876,7 +992,8 @@ In this environment, the public model catalog was verified live, and the real Fa
 - `mcp 2.3.0` is pinned exactly. The bundled servers use `MCPServer` from `mcp.server.mcpserver`; the client launches them over stdio with `sys.executable`.
 - MCP discovery and calls start fresh subprocesses. Expect a few seconds of latency per operation on Windows; discovery results are cached but call results are not.
 - The semantic cache requires **Redis Stack** (`redis/redis-stack-server`), not a plain Redis image, because it uses RediSearch vector search.
-- Langfuse, OpenTelemetry, Ragas, and Streamlit are deliberately **not installed yet** to avoid premature dependency conflicts. They will be added phase by phase with compatibility checks.
+- Langfuse 5.3.0 and the OpenTelemetry SDK are installed. OpenTelemetry is pinned below 1.46 because the installed FastAPI version expects the older `opentelemetry._logs.get_logger` signature.
+- Ragas and Streamlit are deliberately **not installed yet** to avoid premature dependency conflicts. They will be added phase by phase with compatibility checks.
 
 ---
 
@@ -889,9 +1006,9 @@ In this environment, the public model catalog was verified live, and the real Fa
 | 3 | Knowledge and Research MCP servers, real MCP client | **Implemented** |
 | 4 | LangGraph stateful agent with MCP tool orchestration | **Implemented** |
 | 5 | Redis semantic cache with TTL, versioning, analytics | **Implemented** |
-| 6 | Langfuse + OpenTelemetry traces and spans | Planned |
+| 6 | Langfuse + OpenTelemetry traces, metrics, request correlation | **Implemented** |
 | 7 | Ragas + custom evaluations, datasets, regressions | Planned |
 | 8 | Streamlit multipage dashboard | Planned |
 | 9 | PostgreSQL/Alembic, Docker Compose, integration tests | Planned |
 
-See `docs/architecture.md` for the target system architecture, `docs/phase-1.md` for Phase 1 decisions, `docs/phase-2.md` for the RAG implementation, `docs/phase-3.md` for the MCP client and tool-server details, `docs/phase-4.md` for the LangGraph agent, and `docs/phase-5.md` for the Redis semantic cache.
+See `docs/architecture.md` for the target system architecture, `docs/phase-1.md` for Phase 1 decisions, `docs/phase-2.md` for the RAG implementation, `docs/phase-3.md` for the MCP client and tool-server details, `docs/phase-4.md` for the LangGraph agent, `docs/phase-5.md` for the Redis semantic cache, and `docs/phase-6.md` for observability.
