@@ -48,3 +48,4 @@ desktop.ini
 
 # Docker / local volumes
 .docker/
+README.md
