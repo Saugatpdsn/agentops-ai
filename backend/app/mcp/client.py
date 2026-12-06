@@ -98,6 +98,12 @@ class MCPClientService:
         return {
             "AGENTOPS_API_BASE_URL": self._settings.mcp_server_api_base_url,
             "AGENTOPS_API_PREFIX": self._settings.mcp_server_api_prefix,
+            "AGENTOPS_API_KEY": (
+                self._settings.api_key.get_secret_value()
+                if self._settings.api_key is not None
+                else ""
+            ),
+            "AGENTOPS_API_KEY_HEADER": self._settings.api_key_header,
             "MCP_HTTP_TIMEOUT_SECONDS": str(self._settings.mcp_server_http_timeout_seconds),
             "MCP_RESEARCH_TIMEOUT_SECONDS": str(self._settings.mcp_research_timeout_seconds),
             "MCP_RESEARCH_MAX_BYTES": str(self._settings.mcp_research_max_bytes),

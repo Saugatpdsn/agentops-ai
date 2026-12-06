@@ -10,11 +10,29 @@ import time
 import uuid
 from typing import Any
 
-from app.core.context import reset_request_id, set_request_id
+from app.core.context import (
+    reset_request_id,
+    reset_tenant_id,
+    reset_user_id,
+    set_request_id,
+    set_tenant_id,
+    set_user_id,
+)
 from app.core.logging import get_logger
 from app.observability.service import ObservabilityService
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_IDENTITY_PATTERN = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+
+
+def _identity(scope: dict[str, Any], header: bytes) -> str | None:
+    for key, value in scope.get("headers", []):
+        if key.lower() == header:
+            candidate = value.decode("latin-1").strip()
+            if _IDENTITY_PATTERN.fullmatch(candidate):
+                return candidate
+            return None
+    return None
 
 logger = get_logger(__name__)
 
@@ -48,6 +66,9 @@ class RequestContextMiddleware:
 
         request_id = _resolve_request_id(scope)
         token = set_request_id(request_id)
+        tenant = _identity(scope, b"x-tenant-id") or "public"
+        tenant_token = set_tenant_id(tenant)
+        user_token = set_user_id(_identity(scope, b"x-user-id") or "-")
         started = time.perf_counter()
         response_status = 500
         span_context = None
@@ -93,6 +114,10 @@ class RequestContextMiddleware:
             trace_id = span.trace_id if span is not None else None
             if span_context is not None:
                 span_context.__exit__(None, None, None)
+            if self._observability is not None:
+                self._observability.record_http(
+                    status_code=response_status, latency_ms=duration_ms
+                )
             logger.info(
                 "http_request",
                 extra={
@@ -101,6 +126,9 @@ class RequestContextMiddleware:
                     "http_status": response_status,
                     "duration_ms": duration_ms,
                     "trace_id": trace_id,
+                    "tenant_id": tenant,
                 },
             )
             reset_request_id(token)
+            reset_tenant_id(tenant_token)
+            reset_user_id(user_token)

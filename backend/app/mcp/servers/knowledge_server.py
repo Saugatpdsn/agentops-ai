@@ -18,6 +18,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 BASE_URL = os.getenv("AGENTOPS_API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 API_PREFIX = os.getenv("AGENTOPS_API_PREFIX", "/api/v1").rstrip("/")
 HTTP_TIMEOUT = float(os.getenv("MCP_HTTP_TIMEOUT_SECONDS", "15"))
+API_KEY = os.getenv("AGENTOPS_API_KEY", "").strip()
+API_KEY_HEADER = os.getenv("AGENTOPS_API_KEY_HEADER", "X-API-Key").strip() or "X-API-Key"
 
 server = MCPServer(
     "agentops-knowledge",
@@ -35,9 +37,12 @@ async def _request(
     json_body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     url = f"{BASE_URL}{API_PREFIX}{path}"
+    headers = {API_KEY_HEADER: API_KEY} if API_KEY else None
     try:
         async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-            response = await client.request(method, url, json=json_body)
+            response = await client.request(
+                method, url, json=json_body, headers=headers
+            )
     except httpx.HTTPError as exc:
         raise ToolError(
             f"Knowledge API request failed: {type(exc).__name__}"

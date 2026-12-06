@@ -9,16 +9,27 @@ exporter and an optional OTLP exporter so both see the same trace tree.
 from __future__ import annotations
 
 import json
+import time
+import uuid
 from collections.abc import Mapping
+from contextvars import ContextVar
 from typing import Any
 
 from app.core.config import Settings
 from app.core.context import get_request_id
 from app.core.logging import get_logger
+from app.observability.local import LocalTraceStore, RuntimeMetrics
+from app.observability.types import RuntimeSnapshot, SpanRecord, TraceDetail, TraceSummary
 
 logger = get_logger(__name__)
 
 _TRACER_NAME = "agentops.observability"
+
+# (trace_id, span_id) of the current local span. Used only to build the
+# privacy-safe span hierarchy shown in the dashboard.
+_current_local_span: ContextVar[tuple[str, str] | None] = ContextVar(
+    "agentops_current_local_span", default=None
+)
 
 
 def _json(value: Any) -> str:
@@ -69,20 +80,30 @@ class SpanHandle:
         langfuse_span: Any | None = None,
         *,
         capture_content: bool = False,
+        local_record: SpanRecord | None = None,
     ) -> None:
         self._otel_span = otel_span
         self._langfuse_span = langfuse_span
         self._capture_content = capture_content
+        self.local_record = local_record
 
     @classmethod
     def noop(cls) -> SpanHandle:
         return cls(None, None, capture_content=False)
 
     def set_attribute(self, key: str, value: Any) -> None:
-        if self._otel_span is None or value is None:
+        if value is None:
             return
         try:
-            self._otel_span.set_attribute(key, _clean_attributes({key: value})[key])
+            cleaned = _clean_attributes({key: value})[key]
+        except Exception:  # pragma: no cover - defensive guard
+            cleaned = str(value)
+        if self.local_record is not None:
+            self.local_record.attributes[key] = cleaned
+        if self._otel_span is None:
+            return
+        try:
+            self._otel_span.set_attribute(key, cleaned)
         except Exception:  # pragma: no cover - defensive SDK guard
             logger.debug("observability_attribute_failed", extra={"key": key})
 
@@ -138,6 +159,8 @@ class SpanHandle:
 
     @property
     def trace_id(self) -> str | None:
+        if self.local_record is not None:
+            return self.local_record.trace_id
         if self._otel_span is None:
             return None
         try:
@@ -150,6 +173,8 @@ class SpanHandle:
 
     @property
     def span_id(self) -> str | None:
+        if self.local_record is not None:
+            return self.local_record.span_id
         if self._otel_span is None:
             return None
         try:
@@ -161,6 +186,9 @@ class SpanHandle:
         return format(context.span_id, "016x")
 
     def record_error(self, error: BaseException) -> None:
+        if self.local_record is not None:
+            self.local_record.status = "error"
+            self.local_record.error = f"{type(error).__name__}: {error}"[:500]
         if self._otel_span is not None:
             from opentelemetry.trace import Status, StatusCode
 
@@ -179,6 +207,10 @@ class SpanHandle:
                 logger.debug("observability_langfuse_error_failed")
 
     def set_status(self, ok: bool, description: str | None = None) -> None:
+        if self.local_record is not None:
+            self.local_record.status = "ok" if ok else "error"
+            if not ok and description:
+                self.local_record.error = description[:500]
         if self._otel_span is None:
             return
         from opentelemetry.trace import Status, StatusCode
@@ -210,10 +242,31 @@ class _SpanContext:
         self._metadata = dict(metadata or {})
         self._context: Any | None = None
         self._handle = SpanHandle.noop()
+        self._record: SpanRecord | None = None
+        self._token: Any | None = None
+        self._started_at = 0.0
 
     def __enter__(self) -> SpanHandle:
         if not self._service.enabled:
             return SpanHandle.noop()
+
+        parent = _current_local_span.get()
+        trace_id = parent[0] if parent else uuid.uuid4().hex
+        span_id = uuid.uuid4().hex[:16]
+        self._started_at = time.time()
+        if self._service.local_traces_enabled:
+            self._record = SpanRecord(
+                trace_id=trace_id,
+                span_id=span_id,
+                parent_span_id=parent[1] if parent else None,
+                name=self._name,
+                kind=self._kind,
+                started_at=self._started_at,
+                ended_at=self._started_at,
+                duration_ms=0.0,
+                request_id=get_request_id() if get_request_id() != "-" else None,
+                attributes={},
+            )
 
         if self._service._langfuse is not None:
             try:
@@ -229,7 +282,12 @@ class _SpanContext:
                     otel_span,
                     wrapper,
                     capture_content=self._service.capture_content,
+                    local_record=self._record,
                 )
+                if self._record is not None:
+                    self._token = _current_local_span.set(
+                        (self._record.trace_id, self._record.span_id)
+                    )
                 self._handle.set_attributes(self._attributes)
                 return self._handle
             except Exception as exc:  # pragma: no cover - defensive SDK guard
@@ -242,16 +300,38 @@ class _SpanContext:
         if self._service._tracer is not None:
             attributes = dict(self._attributes)
             attributes.setdefault("langfuse.observation.type", self._kind)
-            self._context = self._service._tracer.start_as_current_span(
-                self._name,
-                attributes=_clean_attributes(attributes),
-            )
-            span = self._context.__enter__()
+            try:
+                self._context = self._service._tracer.start_as_current_span(
+                    self._name,
+                    attributes=_clean_attributes(attributes),
+                )
+                span = self._context.__enter__()
+            except Exception as exc:  # pragma: no cover - defensive SDK guard
+                logger.warning(
+                    "observability_otel_span_failed",
+                    extra={"error": type(exc).__name__, "span_name": self._name},
+                )
+                self._context = None
+                self._finish_record(exc_type=None, exc=None)
+                return SpanHandle.noop()
             self._handle = SpanHandle(
                 span,
                 None,
                 capture_content=self._service.capture_content,
+                local_record=self._record,
             )
+            if self._record is not None:
+                try:
+                    span_context = span.get_span_context()
+                    if span_context.is_valid:
+                        self._record.trace_id = format(span_context.trace_id, "032x")
+                        self._record.span_id = format(span_context.span_id, "016x")
+                        self._token = _current_local_span.set(
+                            (self._record.trace_id, self._record.span_id)
+                        )
+                except Exception:  # pragma: no cover - defensive SDK guard
+                    pass
+            self._handle.set_attributes(self._attributes)
             if self._metadata:
                 self._handle.set_attribute(
                     "langfuse.observation.metadata",
@@ -259,12 +339,34 @@ class _SpanContext:
                 )
             return self._handle
 
+        self._finish_record(exc_type=None, exc=None)
         return SpanHandle.noop()
 
+    def _finish_record(self, *, exc_type: Any, exc: Any) -> None:
+        record = self._record
+        if record is None:
+            return
+        record.ended_at = time.time()
+        record.duration_ms = round((record.ended_at - record.started_at) * 1000, 2)
+        if exc is not None and record.status != "error":
+            record.status = "error"
+            record.error = f"{exc_type.__name__}: {exc}"[:500] if exc_type else str(exc)[:500]
+        elif record.status == "unset":
+            record.status = "ok"
+        self._service._local_traces.add(record)
+        if self._token is not None:
+            _current_local_span.reset(self._token)
+            self._token = None
+        self._record = None
+
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
-        if self._context is not None:
-            return bool(self._context.__exit__(exc_type, exc, traceback))
-        return False
+        result = False
+        try:
+            if self._context is not None:
+                result = bool(self._context.__exit__(exc_type, exc, traceback))
+        finally:
+            self._finish_record(exc_type=exc_type, exc=exc)
+        return result
 
     async def __aenter__(self) -> SpanHandle:
         return self.__enter__()
@@ -414,6 +516,8 @@ class ObservabilityService:
         self._langfuse = langfuse_client
         self._tracer = None
         self._metrics = _Metrics()
+        self._runtime = RuntimeMetrics()
+        self._local_traces = LocalTraceStore(settings.observability_local_trace_limit)
         self._owns_tracer_provider = False
         self._owns_meter_provider = False
         if self._enabled:
@@ -449,12 +553,47 @@ class ObservabilityService:
         return self._settings.observability_capture_content
 
     @property
+    def local_traces_enabled(self) -> bool:
+        return self._enabled and self._settings.observability_local_traces
+
+    @property
     def service_name(self) -> str:
         return self._settings.otel_service_name
 
     @property
     def sample_ratio(self) -> float:
         return self._settings.otel_traces_sampler_ratio
+
+    @property
+    def local_trace_limit(self) -> int:
+        return self._local_traces.limit
+
+    def trace_list(
+        self,
+        *,
+        limit: int = 50,
+        name: str | None = None,
+        request_id: str | None = None,
+    ) -> list[TraceSummary]:
+        if not self.local_traces_enabled:
+            return []
+        return self._local_traces.list_traces(
+            limit=limit, name=name, request_id=request_id
+        )
+
+    def trace_detail(self, trace_id: str) -> TraceDetail | None:
+        if not self.local_traces_enabled:
+            return None
+        return self._local_traces.get_trace(trace_id)
+
+    def clear_local_traces(self) -> int:
+        return self._local_traces.clear()
+
+    def runtime_snapshot(self) -> RuntimeSnapshot:
+        return self._runtime.snapshot()
+
+    def record_http(self, *, status_code: int, latency_ms: float) -> None:
+        self._runtime.record_http(status_code=status_code, latency_ms=latency_ms)
 
     def span(
         self,
@@ -504,6 +643,12 @@ class ObservabilityService:
             fallback_used=fallback_used,
             status=status,
         )
+        self._runtime.record_llm(
+            total_tokens=total_tokens,
+            cost_credits=cost_credits,
+            latency_ms=latency_ms,
+            status=status,
+        )
 
     def record_tool(
         self,
@@ -519,12 +664,30 @@ class ObservabilityService:
             is_error=is_error,
             latency_ms=latency_ms,
         )
+        self._runtime.record_tool(is_error=is_error, latency_ms=latency_ms)
 
     def record_retrieval(self, *, hits: int, top_k: int, latency_ms: float) -> None:
         self._metrics.record_retrieval(hits=hits, top_k=top_k, latency_ms=latency_ms)
+        self._runtime.record_retrieval(hits=hits, latency_ms=latency_ms)
 
-    def record_cache(self, *, hit: bool, reason: str, latency_ms: float) -> None:
+    def record_retrieval_error(self) -> None:
+        self._runtime.record_retrieval_error()
+
+    def record_cache(
+        self,
+        *,
+        hit: bool,
+        reason: str,
+        latency_ms: float,
+        similarity: float | None = None,
+    ) -> None:
         self._metrics.record_cache(hit=hit, reason=reason, latency_ms=latency_ms)
+        self._runtime.record_cache(
+            hit=hit,
+            reason=reason,
+            latency_ms=latency_ms,
+            similarity=similarity,
+        )
 
     def health(self) -> tuple[bool, str]:
         if not self._enabled:

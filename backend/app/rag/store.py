@@ -57,15 +57,24 @@ class ChromaChunkStore:
         import chromadb
         from chromadb.config import Settings as ChromaSettings
 
-        path = Path(self._settings.chroma_path).expanduser().resolve()
-        path.mkdir(parents=True, exist_ok=True)
-        client = chromadb.PersistentClient(
-            path=str(path),
-            settings=ChromaSettings(
-                anonymized_telemetry=False,
-                allow_reset=False,
-            ),
+        chroma_settings = ChromaSettings(
+            anonymized_telemetry=False,
+            allow_reset=False,
         )
+        if self._settings.chroma_host:
+            client = chromadb.HttpClient(
+                host=self._settings.chroma_host,
+                port=self._settings.chroma_port,
+                ssl=self._settings.chroma_ssl,
+                settings=chroma_settings,
+            )
+        else:
+            path = Path(self._settings.chroma_path).expanduser().resolve()
+            path.mkdir(parents=True, exist_ok=True)
+            client = chromadb.PersistentClient(
+                path=str(path),
+                settings=chroma_settings,
+            )
         try:
             collection = client.get_collection(
                 name=self.collection_name,

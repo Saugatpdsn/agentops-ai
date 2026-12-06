@@ -3,8 +3,19 @@
 from __future__ import annotations
 
 from app.agent.types import AgentRunResult, AgentToolExecution, AgentTraceEvent
-from app.cache.types import CacheStats
+from app.cache.types import CacheEntry, CacheStats
 from app.core.config import Settings
+from app.evaluations.types import (
+    CaseResult,
+    EvalCase,
+    EvalDataset,
+    EvaluationRun,
+    MetricAggregate,
+    MetricsSummary,
+    MetricValue,
+    Regression,
+    RunSummary,
+)
 from app.llm.types import (
     LLMResult,
     ModelCapabilities,
@@ -17,6 +28,12 @@ from app.mcp.types import (
     MCPToolDescriptor,
     MCPToolList,
     MCPToolResult,
+)
+from app.observability.types import (
+    CacheLookupSample,
+    RuntimeSnapshot,
+    TraceDetail,
+    TraceSummary,
 )
 from app.rag.types import (
     CacheInfo,
@@ -33,15 +50,24 @@ from app.schemas import (
     AgentRunResponse,
     AgentToolExecutionResponse,
     AgentTraceEventResponse,
+    CacheAnalyticsResponse,
+    CacheEntriesResponse,
+    CacheEntryResponse,
     CacheInfoResponse,
+    CacheLookupSampleResponse,
     CacheStatsResponse,
+    CaseResultResponse,
     CatalogStatusResponse,
     ChatResponse,
     CitationResponse,
+    DatasetDetailResponse,
+    DatasetSummaryResponse,
     DocumentChunkResponse,
     DocumentDetailResponse,
     DocumentListResponse,
     DocumentSummaryResponse,
+    EvalCaseInput,
+    EvaluationRunResponse,
     IngestDocumentResponse,
     KnowledgeStatsResponse,
     LLMMetadataResponse,
@@ -50,13 +76,23 @@ from app.schemas import (
     MCPToolCallResponse,
     MCPToolListResponse,
     MCPToolResponse,
+    MetricAggregateResponse,
+    MetricsSummaryResponse,
+    MetricValueResponse,
     ModelCapabilitiesResponse,
     ModelDescriptorResponse,
     ModelListResponse,
     RAGQueryResponse,
+    RegressionResponse,
+    RunListResponse,
+    RunSummaryResponse,
+    RuntimeMetricsResponse,
     SearchHitResponse,
     SearchResponse,
     TokenUsageResponse,
+    TraceDetailResponse,
+    TraceSpanResponse,
+    TraceSummaryResponse,
 )
 
 
@@ -234,6 +270,109 @@ def cache_stats_response(stats: CacheStats) -> CacheStatsResponse:
         errors=stats.errors,
         entries=stats.entries,
         hit_rate=stats.hit_rate,
+        tenant_isolation=stats.tenant_isolation,
+    )
+
+
+def cache_entry_response(entry: CacheEntry) -> CacheEntryResponse:
+    return CacheEntryResponse(
+        key=entry.key,
+        namespace=entry.namespace,
+        model=entry.model,
+        prompt_version=entry.prompt_version,
+        created_at=entry.created_at,
+        age_seconds=entry.age_seconds,
+        hit_count=entry.hit_count,
+        answer_chars=entry.answer_chars,
+        ttl_seconds=entry.ttl_seconds,
+    )
+
+
+def cache_entries_response(entries: list[CacheEntry]) -> CacheEntriesResponse:
+    return CacheEntriesResponse(
+        entries=[cache_entry_response(entry) for entry in entries],
+        count=len(entries),
+    )
+
+
+def cache_lookup_sample_response(sample: CacheLookupSample) -> CacheLookupSampleResponse:
+    return CacheLookupSampleResponse(
+        timestamp=sample.timestamp,
+        hit=sample.hit,
+        reason=sample.reason,
+        similarity=sample.similarity,
+        latency_ms=sample.latency_ms,
+    )
+
+
+def cache_analytics_response(
+    stats: CacheStats,
+    entries: list[CacheEntry],
+    recent_lookups: list[CacheLookupSample],
+) -> CacheAnalyticsResponse:
+    return CacheAnalyticsResponse(
+        stats=cache_stats_response(stats),
+        entries=[cache_entry_response(entry) for entry in entries],
+        recent_lookups=[
+            cache_lookup_sample_response(sample) for sample in recent_lookups
+        ],
+    )
+
+
+def trace_summary_response(summary: TraceSummary) -> TraceSummaryResponse:
+    return TraceSummaryResponse(
+        trace_id=summary.trace_id,
+        root_name=summary.root_name,
+        started_at=summary.started_at,
+        duration_ms=summary.duration_ms,
+        span_count=summary.span_count,
+        error_count=summary.error_count,
+        request_id=summary.request_id,
+    )
+
+
+def trace_detail_response(detail: TraceDetail) -> TraceDetailResponse:
+    return TraceDetailResponse(
+        trace_id=detail.trace_id,
+        started_at=detail.started_at,
+        duration_ms=detail.duration_ms,
+        span_count=detail.span_count,
+        error_count=detail.error_count,
+        request_id=detail.request_id,
+        spans=[TraceSpanResponse(**span) for span in detail.spans],
+    )
+
+
+def runtime_metrics_response(snapshot: RuntimeSnapshot) -> RuntimeMetricsResponse:
+    return RuntimeMetricsResponse(
+        started_at=snapshot.started_at,
+        uptime_seconds=snapshot.uptime_seconds,
+        http_requests=snapshot.http_requests,
+        http_errors=snapshot.http_errors,
+        error_rate=snapshot.error_rate,
+        http_latency_ms_avg=snapshot.http_latency_ms_avg,
+        llm_calls=snapshot.llm_calls,
+        llm_errors=snapshot.llm_errors,
+        llm_tokens=snapshot.llm_tokens,
+        llm_cost_credits=snapshot.llm_cost_credits,
+        llm_cost_available=snapshot.llm_cost_available,
+        llm_latency_ms_avg=snapshot.llm_latency_ms_avg,
+        tool_calls=snapshot.tool_calls,
+        tool_errors=snapshot.tool_errors,
+        tool_latency_ms_avg=snapshot.tool_latency_ms_avg,
+        retrieval_calls=snapshot.retrieval_calls,
+        retrieval_errors=snapshot.retrieval_errors,
+        retrieval_hits=snapshot.retrieval_hits,
+        retrieval_latency_ms_avg=snapshot.retrieval_latency_ms_avg,
+        cache_lookups=snapshot.cache_lookups,
+        cache_hits=snapshot.cache_hits,
+        cache_errors=snapshot.cache_errors,
+        cache_hit_rate=snapshot.cache_hit_rate,
+        cache_latency_ms_avg=snapshot.cache_latency_ms_avg,
+        recent_cache_lookups=[
+            cache_lookup_sample_response(sample)
+            for sample in snapshot.recent_cache_lookups
+        ],
     )
 
 
@@ -439,4 +578,191 @@ def model_list_response(description: ModelListDescription) -> ModelListResponse:
             url=description.catalog.url,
             error=description.catalog.error,
         ),
+    )
+
+
+def eval_case_from_input(payload: EvalCaseInput) -> EvalCase:
+    import uuid
+
+    return EvalCase(
+        case_id=payload.case_id or f"case_{uuid.uuid4().hex[:12]}",
+        question=payload.question,
+        ground_truth=payload.ground_truth,
+        retrieved_contexts=list(payload.retrieved_contexts),
+        generated_answer=payload.generated_answer,
+        expected_tools=(
+            None if payload.expected_tools is None else list(payload.expected_tools)
+        ),
+        actual_tools=None if payload.actual_tools is None else list(payload.actual_tools),
+        expected_citations=(
+            None if payload.expected_citations is None else list(payload.expected_citations)
+        ),
+        actual_citations=(
+            None if payload.actual_citations is None else list(payload.actual_citations)
+        ),
+        request_id=payload.request_id,
+        model=payload.model,
+        prompt_version=payload.prompt_version,
+        latency_ms=payload.latency_ms,
+        metadata=dict(payload.metadata),
+    )
+
+
+def metric_value_response(metric: MetricValue) -> MetricValueResponse:
+    return MetricValueResponse(
+        name=metric.name,
+        value=metric.value,
+        available=metric.available,
+        method=metric.method,
+        explanation=metric.explanation,
+        evaluator_model=metric.evaluator_model,
+        latency_ms=metric.latency_ms,
+        sample_count=metric.sample_count,
+    )
+
+
+def case_result_response(case: CaseResult) -> CaseResultResponse:
+    return CaseResultResponse(
+        case_id=case.case_id,
+        question=case.question,
+        metrics=[metric_value_response(metric) for metric in case.metrics],
+        composite_score=case.composite_score,
+        passed=case.passed,
+        failed=case.failed,
+        error=case.error,
+        warnings=list(case.warnings),
+        dataset_id=case.dataset_id,
+        request_id=case.request_id,
+        model=case.model,
+        prompt_version=case.prompt_version,
+        latency_ms=case.latency_ms,
+        created_at=case.created_at,
+    )
+
+
+def regression_response(regression: Regression) -> RegressionResponse:
+    return RegressionResponse(
+        metric=regression.metric,
+        baseline=regression.baseline,
+        current=regression.current,
+        delta=regression.delta,
+        threshold=regression.threshold,
+        direction=regression.direction,
+        explanation=regression.explanation,
+    )
+
+
+def evaluation_run_response(run: EvaluationRun) -> EvaluationRunResponse:
+    return EvaluationRunResponse(
+        run_id=run.run_id,
+        kind=run.kind,
+        created_at=run.created_at,
+        dataset_id=run.dataset_id,
+        dataset_name=run.dataset_name,
+        model=run.model,
+        prompt_version=run.prompt_version,
+        judge_model=run.judge_model,
+        case_count=run.case_count,
+        failed_count=run.failed_count,
+        composite_score=run.composite_score,
+        pass_rate=run.pass_rate,
+        latency_ms=run.latency_ms,
+        metrics=[metric_value_response(metric) for metric in run.metrics],
+        cases=[case_result_response(case) for case in run.cases],
+        regressions=[regression_response(item) for item in run.regressions],
+        baseline_run_id=run.baseline_run_id,
+        warnings=list(run.warnings),
+        request_id=run.request_id,
+    )
+
+
+def run_summary_response(run: RunSummary) -> RunSummaryResponse:
+    return RunSummaryResponse(
+        run_id=run.run_id,
+        kind=run.kind,
+        created_at=run.created_at,
+        dataset_id=run.dataset_id,
+        dataset_name=run.dataset_name,
+        model=run.model,
+        prompt_version=run.prompt_version,
+        judge_model=run.judge_model,
+        case_count=run.case_count,
+        failed_count=run.failed_count,
+        composite_score=run.composite_score,
+        pass_rate=run.pass_rate,
+        latency_ms=run.latency_ms,
+        request_id=run.request_id,
+    )
+
+
+def run_list_response(runs: list[RunSummary], *, limit: int) -> RunListResponse:
+    return RunListResponse(
+        runs=[run_summary_response(run) for run in runs],
+        count=len(runs),
+        limit=limit,
+    )
+
+
+def metric_aggregate_response(metric: MetricAggregate) -> MetricAggregateResponse:
+    return MetricAggregateResponse(
+        name=metric.name,
+        average=metric.average,
+        minimum=metric.minimum,
+        maximum=metric.maximum,
+        sample_count=metric.sample_count,
+        unavailable_count=metric.unavailable_count,
+        methods=list(metric.methods),
+        explanation=metric.explanation,
+    )
+
+
+def metrics_summary_response(summary: MetricsSummary) -> MetricsSummaryResponse:
+    return MetricsSummaryResponse(
+        run_count=summary.run_count,
+        case_count=summary.case_count,
+        failed_case_count=summary.failed_case_count,
+        pass_rate=summary.pass_rate,
+        composite_average=summary.composite_average,
+        metrics=[metric_aggregate_response(metric) for metric in summary.metrics],
+        window=summary.window,
+        notes=list(summary.notes),
+    )
+
+
+def dataset_summary_response(dataset: EvalDataset) -> DatasetSummaryResponse:
+    return DatasetSummaryResponse(
+        dataset_id=dataset.dataset_id,
+        name=dataset.name,
+        description=dataset.description,
+        case_count=len(dataset.cases),
+        version=dataset.version,
+        created_at=dataset.created_at,
+        updated_at=dataset.updated_at,
+        sample_questions=[case.question[:200] for case in dataset.cases[:5]],
+    )
+
+
+def dataset_detail_response(dataset: EvalDataset) -> DatasetDetailResponse:
+    summary = dataset_summary_response(dataset)
+    return DatasetDetailResponse(
+        **summary.model_dump(),
+        cases=[
+            EvalCaseInput(
+                case_id=case.case_id,
+                question=case.question,
+                ground_truth=case.ground_truth,
+                retrieved_contexts=list(case.retrieved_contexts),
+                generated_answer=case.generated_answer,
+                expected_tools=case.expected_tools,
+                actual_tools=case.actual_tools,
+                expected_citations=case.expected_citations,
+                actual_citations=case.actual_citations,
+                request_id=case.request_id,
+                model=case.model,
+                prompt_version=case.prompt_version,
+                latency_ms=case.latency_ms,
+                metadata=dict(case.metadata),
+            )
+            for case in dataset.cases
+        ],
     )

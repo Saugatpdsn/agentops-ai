@@ -278,10 +278,47 @@ class CacheStatsResponse(BaseModel):
     errors: int
     entries: int | None = None
     hit_rate: float | None = None
+    tenant_isolation: bool = True
+
+
+class CacheEntryResponse(BaseModel):
+    key: str
+    namespace: str
+    model: str
+    prompt_version: str
+    created_at: float
+    age_seconds: float | None = None
+    hit_count: int
+    answer_chars: int
+    ttl_seconds: float | None = None
+
+
+class CacheEntriesResponse(BaseModel):
+    entries: list[CacheEntryResponse]
+    count: int
+
+
+class CacheLookupSampleResponse(BaseModel):
+    timestamp: str
+    hit: bool
+    reason: str
+    similarity: float | None = None
+    latency_ms: float
+
+
+class CacheAnalyticsResponse(BaseModel):
+    stats: CacheStatsResponse
+    entries: list[CacheEntryResponse]
+    recent_lookups: list[CacheLookupSampleResponse] = Field(default_factory=list)
 
 
 class CacheClearResponse(BaseModel):
     deleted: int
+
+
+class CacheDeleteEntryResponse(BaseModel):
+    key: str
+    deleted: bool
 
 
 class KnowledgeStatsResponse(BaseModel):
@@ -378,6 +415,277 @@ class ObservabilityInfo(BaseModel):
     sample_ratio: float
     capture_content: bool
     exporters: list[str] = Field(default_factory=list)
+    local_traces: bool = True
+    local_trace_limit: int = 200
+
+
+class EvaluationsInfo(BaseModel):
+    enabled: bool
+    llm_judge_default: bool
+    llm_judge_available: bool
+    ragas_enabled: bool
+    ragas_installed: bool
+    max_batch_size: int
+    regression_threshold: float
+    pass_threshold: float
+    persistence: str
+
+
+class PersistenceInfo(BaseModel):
+    database_configured: bool
+    backend: str
+    auto_create: bool
+
+
+class TraceSpanResponse(BaseModel):
+    trace_id: str
+    span_id: str
+    parent_span_id: str | None = None
+    depth: int = 0
+    name: str
+    kind: str
+    started_at: str
+    ended_at: str
+    duration_ms: float
+    status: str
+    error: str | None = None
+    request_id: str | None = None
+    attributes: dict[str, Any] = Field(default_factory=dict)
+
+
+class TraceSummaryResponse(BaseModel):
+    trace_id: str
+    root_name: str
+    started_at: str
+    duration_ms: float
+    span_count: int
+    error_count: int
+    request_id: str | None = None
+
+
+class TraceListResponse(BaseModel):
+    enabled: bool
+    traces: list[TraceSummaryResponse]
+    count: int
+    limit: int
+    reason: str | None = None
+
+
+class TraceDetailResponse(BaseModel):
+    trace_id: str
+    started_at: str
+    duration_ms: float
+    span_count: int
+    error_count: int
+    request_id: str | None = None
+    spans: list[TraceSpanResponse] = Field(default_factory=list)
+
+
+class RuntimeMetricsResponse(BaseModel):
+    started_at: str
+    uptime_seconds: float
+    http_requests: int
+    http_errors: int
+    error_rate: float | None = None
+    http_latency_ms_avg: float | None = None
+    llm_calls: int
+    llm_errors: int
+    llm_tokens: int
+    llm_cost_credits: float | None = None
+    llm_cost_available: bool
+    llm_latency_ms_avg: float | None = None
+    tool_calls: int
+    tool_errors: int
+    tool_latency_ms_avg: float | None = None
+    retrieval_calls: int
+    retrieval_errors: int
+    retrieval_hits: int
+    retrieval_latency_ms_avg: float | None = None
+    cache_lookups: int
+    cache_hits: int
+    cache_errors: int
+    cache_hit_rate: float | None = None
+    cache_latency_ms_avg: float | None = None
+    recent_cache_lookups: list[CacheLookupSampleResponse] = Field(default_factory=list)
+
+
+class ClearTracesResponse(BaseModel):
+    cleared: int
+
+
+class EvalCaseInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case_id: str | None = Field(default=None, max_length=128)
+    question: str = Field(min_length=1, max_length=8_000)
+    ground_truth: str | None = Field(default=None, max_length=50_000)
+    retrieved_contexts: list[str] = Field(default_factory=list, max_length=100)
+    generated_answer: str = Field(default="", max_length=50_000)
+    expected_tools: list[str] | None = Field(default=None, max_length=50)
+    actual_tools: list[str] | None = Field(default=None, max_length=50)
+    expected_citations: list[int] | None = Field(default=None, max_length=100)
+    actual_citations: list[int] | None = Field(default=None, max_length=100)
+    request_id: str | None = Field(default=None, max_length=128)
+    model: str | None = Field(default=None, max_length=200)
+    prompt_version: str | None = Field(default=None, max_length=64)
+    latency_ms: float | None = Field(default=None, ge=0)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SingleEvaluationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    case: EvalCaseInput
+    dataset_id: str | None = Field(default=None, max_length=64)
+    use_llm_judge: bool | None = None
+
+
+class BatchEvaluationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str | None = Field(default=None, max_length=64)
+    cases: list[EvalCaseInput] | None = Field(default=None, max_length=1_000)
+    use_llm_judge: bool | None = None
+    model: str | None = Field(default=None, max_length=200)
+    prompt_version: str | None = Field(default=None, max_length=64)
+
+
+class DatasetCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2_000)
+    cases: list[EvalCaseInput] = Field(min_length=1, max_length=1_000)
+
+
+class MetricValueResponse(BaseModel):
+    name: str
+    value: float | None = None
+    available: bool
+    method: str
+    explanation: str | None = None
+    evaluator_model: str | None = None
+    latency_ms: float | None = None
+    sample_count: int = 1
+
+
+class CaseResultResponse(BaseModel):
+    case_id: str
+    question: str
+    metrics: list[MetricValueResponse]
+    composite_score: float | None = None
+    passed: bool | None = None
+    failed: bool
+    error: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    dataset_id: str | None = None
+    request_id: str | None = None
+    model: str | None = None
+    prompt_version: str | None = None
+    latency_ms: float | None = None
+    created_at: str
+
+
+class RegressionResponse(BaseModel):
+    metric: str
+    baseline: float | None = None
+    current: float | None = None
+    delta: float | None = None
+    threshold: float
+    direction: str
+    explanation: str
+
+
+class EvaluationRunResponse(BaseModel):
+    run_id: str
+    kind: str
+    created_at: str
+    dataset_id: str | None = None
+    dataset_name: str | None = None
+    model: str | None = None
+    prompt_version: str | None = None
+    judge_model: str | None = None
+    case_count: int
+    failed_count: int
+    composite_score: float | None = None
+    pass_rate: float | None = None
+    latency_ms: float
+    metrics: list[MetricValueResponse]
+    cases: list[CaseResultResponse]
+    regressions: list[RegressionResponse] = Field(default_factory=list)
+    baseline_run_id: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    request_id: str | None = None
+
+
+class RunSummaryResponse(BaseModel):
+    run_id: str
+    kind: str
+    created_at: str
+    dataset_id: str | None = None
+    dataset_name: str | None = None
+    model: str | None = None
+    prompt_version: str | None = None
+    judge_model: str | None = None
+    case_count: int
+    failed_count: int
+    composite_score: float | None = None
+    pass_rate: float | None = None
+    latency_ms: float
+    request_id: str | None = None
+
+
+class RunListResponse(BaseModel):
+    runs: list[RunSummaryResponse]
+    count: int
+    limit: int
+
+
+class MetricAggregateResponse(BaseModel):
+    name: str
+    average: float | None = None
+    minimum: float | None = None
+    maximum: float | None = None
+    sample_count: int
+    unavailable_count: int
+    methods: list[str] = Field(default_factory=list)
+    explanation: str | None = None
+
+
+class MetricsSummaryResponse(BaseModel):
+    run_count: int
+    case_count: int
+    failed_case_count: int
+    pass_rate: float | None = None
+    composite_average: float | None = None
+    metrics: list[MetricAggregateResponse]
+    window: int
+    notes: list[str] = Field(default_factory=list)
+
+
+class DatasetSummaryResponse(BaseModel):
+    dataset_id: str
+    name: str
+    description: str
+    case_count: int
+    version: str
+    created_at: str
+    updated_at: str
+    sample_questions: list[str] = Field(default_factory=list)
+
+
+class DatasetListResponse(BaseModel):
+    datasets: list[DatasetSummaryResponse]
+    count: int
+
+
+class DatasetDetailResponse(DatasetSummaryResponse):
+    cases: list[EvalCaseInput]
+
+
+class DeleteDatasetResponse(BaseModel):
+    dataset_id: str
+    deleted: bool
 
 
 class MCPServerResponse(BaseModel):
@@ -461,4 +769,6 @@ class InfoResponse(BaseModel):
     agent: AgentInfo
     cache: CacheInfo
     observability: ObservabilityInfo
+    evaluations: EvaluationsInfo
+    persistence: PersistenceInfo
     features: FeatureFlags

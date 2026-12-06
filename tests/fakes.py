@@ -8,7 +8,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage
 
-from app.cache.types import CacheRecord, CacheStoreStats
+from app.cache.types import CacheEntry, CacheRecord, CacheStoreStats
 from app.core.errors import CatalogUnavailableError
 from app.llm.catalog import CatalogModel
 from app.llm.types import (
@@ -231,6 +231,30 @@ class FakeVectorCacheStore:
             errors=self.errors,
             entries=len(self.records),
         )
+
+    async def list_entries(self, *, limit: int = 50) -> list[CacheEntry]:
+        if self.fail:
+            raise RuntimeError("redis unavailable")
+        entries = [
+            CacheEntry(
+                key=key,
+                namespace=str(record["namespace"]),
+                model=str(record["model"]),
+                prompt_version=str(record["prompt_version"]),
+                created_at=float(record["created_at"]),
+                hit_count=int(record["hit_count"]),
+                answer_chars=len(str(record["payload"].get("answer", ""))),
+                ttl_seconds=int(record["ttl_seconds"]),
+            )
+            for key, record in self.records.items()
+        ]
+        entries.sort(key=lambda item: item.created_at, reverse=True)
+        return entries[:limit]
+
+    async def delete_entry(self, key: str) -> bool:
+        if self.fail:
+            raise RuntimeError("redis unavailable")
+        return self.records.pop(key, None) is not None
 
     async def clear(self) -> int:
         if self.fail:

@@ -464,4 +464,23 @@ A raw ASGI middleware assigns a request ID, stores it in a context variable, and
 | Redis vector search | Require Redis Stack, not plain Redis. |
 | Observability backend outage | Optional exporters are fail-open; requests continue with logs only. Content capture is off by default. |
 | Cost unit confusion | Report `cost_credits` and `cost_source`; no USD conversion. |
-| No auth in Phase 1 | Local-only use; add auth before exposing the API. |
+| No auth in Phase 1 | Optional API-key middleware now protects non-public routes; production mode refuses to start without `API_KEY`. |
+
+---
+
+## 9. Implementation status (Phases 7-9)
+
+- **Phase 7 implemented.** Deterministic metrics, optional OpenRouter LLM judge,
+  optional Ragas adapter, JSON datasets, single/batch runs, append-only history,
+  regression comparison, metrics aggregation, and the required `/evaluations`
+  endpoints. Unavailable metrics stay null with explanations.
+- **Phase 8 implemented.** Multipage Streamlit dashboard backed only by live
+  FastAPI calls, with timeouts, error envelopes, empty states, and Plotly charts.
+- **Phase 9 implemented.** Docker Compose for API/dashboard/Postgres/Redis/Chroma,
+  persistent volumes, health checks, Alembic migrations, SQLAlchemy evaluation
+  history, API-key authentication, rate limiting, tenant-isolated cache keys,
+  DOCX upload validation, database readiness checks, and graceful shutdown.
+- Langfuse/OTLP remain optional and fail-open; the local privacy-safe trace
+  buffer powers the dashboard without external credentials.
+- See `docs/phase-7.md`, `docs/phase-8.md`, and `docs/phase-9.md` for operations.
+

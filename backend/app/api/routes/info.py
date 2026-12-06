@@ -4,17 +4,25 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Query
 
-from app.api.deps import ModelRegistryDep, ObservabilityDep, SettingsDep
+from app.api.deps import (
+    DatabaseDep,
+    EvaluationsServiceDep,
+    ModelRegistryDep,
+    ObservabilityDep,
+    SettingsDep,
+)
 from app.rag.prompts import rag_prompt_version
 from app.schemas import (
     AgentInfo,
     CacheInfo,
+    EvaluationsInfo,
     FeatureFlags,
     InfoResponse,
     LLMInfo,
     MCPInfo,
     ModelListResponse,
     ObservabilityInfo,
+    PersistenceInfo,
     RAGInfo,
 )
 from app.schemas.mappers import model_list_response
@@ -23,7 +31,12 @@ router = APIRouter(tags=["system"])
 
 
 @router.get("/info", response_model=InfoResponse)
-async def info(settings: SettingsDep, observability: ObservabilityDep) -> InfoResponse:
+async def info(
+    settings: SettingsDep,
+    observability: ObservabilityDep,
+    evaluations: EvaluationsServiceDep,
+    database: DatabaseDep,
+) -> InfoResponse:
     mcp_servers: list[str] = []
     if settings.mcp_enabled:
         if settings.mcp_knowledge_enabled:
@@ -81,6 +94,24 @@ async def info(settings: SettingsDep, observability: ObservabilityDep) -> InfoRe
             sample_ratio=observability.sample_ratio,
             capture_content=observability.capture_content,
             exporters=observability.exporters,
+            local_traces=observability.local_traces_enabled,
+            local_trace_limit=observability.local_trace_limit,
+        ),
+        evaluations=EvaluationsInfo(
+            enabled=settings.evaluations_enabled,
+            llm_judge_default=settings.evaluations_llm_judge_default,
+            llm_judge_available=evaluations.llm_judge_available,
+            ragas_enabled=settings.evaluations_ragas_enabled,
+            ragas_installed=evaluations.ragas_installed,
+            max_batch_size=settings.evaluations_max_batch_size,
+            regression_threshold=settings.evaluations_regression_threshold,
+            pass_threshold=settings.evaluations_pass_threshold,
+            persistence=evaluations.persistence_backend,
+        ),
+        persistence=PersistenceInfo(
+            database_configured=database.enabled,
+            backend=database.backend,
+            auto_create=settings.database_auto_create,
         ),
         features=FeatureFlags(
             rag=settings.rag_enabled,
@@ -89,6 +120,8 @@ async def info(settings: SettingsDep, observability: ObservabilityDep) -> InfoRe
             semantic_cache=settings.semantic_cache_enabled,
             langfuse=observability.langfuse_enabled,
             opentelemetry=observability.otel_enabled,
+            evaluations=settings.evaluations_enabled,
+            streamlit_dashboard=True,
         ),
     )
 

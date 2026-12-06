@@ -12,8 +12,9 @@ from collections.abc import Sequence
 from typing import Any
 
 from app.cache.store import VectorCacheStore
-from app.cache.types import CacheLookup, CacheStats
+from app.cache.types import CacheEntry, CacheLookup, CacheStats
 from app.core.config import Settings
+from app.core.context import get_tenant_id
 from app.core.errors import CacheDisabledError, CacheUnavailableError
 from app.core.logging import get_logger
 from app.observability.service import ObservabilityService
@@ -71,6 +72,14 @@ class SemanticCacheService:
     def model(self) -> str:
         return self._settings.answer_model or "unconfigured"
 
+    def _scoped_namespace(self, namespace: str) -> str:
+        """Prevent cross-tenant cache reads when isolation is enabled."""
+
+        if not self._settings.semantic_cache_tenant_isolation:
+            return namespace
+        tenant = get_tenant_id().strip() or "public"
+        return f"{namespace}:tenant:{tenant}"
+
     async def lookup(
         self,
         namespace: str,
@@ -82,6 +91,7 @@ class SemanticCacheService:
     ) -> CacheLookup:
         """Look up an answer by embedding plus version filters."""
 
+        namespace = self._scoped_namespace(namespace)
         with self._observability.span(
             "cache.lookup",
             attributes={
@@ -138,7 +148,10 @@ class SemanticCacheService:
                     span.set_attribute("cache.similarity", record.similarity)
                     span.set_attribute("cache.latency_ms", latency_ms)
                     self._observability.record_cache(
-                        hit=False, reason="below_threshold", latency_ms=latency_ms
+                        hit=False,
+                        reason="below_threshold",
+                        latency_ms=latency_ms,
+                        similarity=record.similarity,
                     )
                     return CacheLookup(
                         hit=False,
@@ -154,7 +167,10 @@ class SemanticCacheService:
                 span.set_attribute("cache.similarity", record.similarity)
                 span.set_attribute("cache.latency_ms", latency_ms)
                 self._observability.record_cache(
-                    hit=True, reason="hit", latency_ms=latency_ms
+                    hit=True,
+                    reason="hit",
+                    latency_ms=latency_ms,
+                    similarity=record.similarity,
                 )
                 logger.info(
                     "semantic_cache_hit",
@@ -209,6 +225,7 @@ class SemanticCacheService:
     ) -> bool:
         """Store one answer. Failures are logged and never break the request."""
 
+        namespace = self._scoped_namespace(namespace)
         with self._observability.span(
             "cache.store",
             attributes={
@@ -273,6 +290,7 @@ class SemanticCacheService:
                 ttl_seconds=self.ttl_seconds,
                 similarity_threshold=self.similarity_threshold,
                 prompt_version=self.prompt_version,
+                tenant_isolation=self._settings.semantic_cache_tenant_isolation,
             )
         try:
             raw = await self._store.stats()
@@ -289,6 +307,7 @@ class SemanticCacheService:
                 ttl_seconds=self.ttl_seconds,
                 similarity_threshold=self.similarity_threshold,
                 prompt_version=self.prompt_version,
+                tenant_isolation=self._settings.semantic_cache_tenant_isolation,
             )
         return CacheStats(
             enabled=True,
@@ -303,7 +322,43 @@ class SemanticCacheService:
             stores=raw.stores,
             errors=raw.errors,
             entries=raw.entries,
+            tenant_isolation=self._settings.semantic_cache_tenant_isolation,
         )
+
+    async def entries(self, *, limit: int = 50) -> list[CacheEntry]:
+        if not self.enabled:
+            return []
+        try:
+            return await self._store.list_entries(limit=limit)
+        except Exception as exc:
+            logger.warning(
+                "semantic_cache_entries_failed",
+                extra={"error": type(exc).__name__},
+            )
+            raise CacheUnavailableError(
+                "The semantic cache is enabled but Redis is unavailable.",
+                details={"index": self.index},
+            ) from exc
+
+    async def delete_entry(self, key: str) -> bool:
+        if not self.enabled:
+            raise CacheDisabledError(
+                "The semantic cache is disabled. Set SEMANTIC_CACHE_ENABLED=true."
+            )
+        try:
+            deleted = await self._store.delete_entry(key)
+        except Exception as exc:
+            logger.warning(
+                "semantic_cache_delete_entry_failed",
+                extra={"error": type(exc).__name__},
+            )
+            raise CacheUnavailableError(
+                "The semantic cache is enabled but Redis is unavailable.",
+                details={"index": self.index},
+            ) from exc
+        if deleted:
+            logger.info("semantic_cache_entry_deleted", extra={"key": key})
+        return deleted
 
     async def clear(self) -> int:
         if not self.enabled:

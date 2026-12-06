@@ -57,6 +57,9 @@ class Settings(BaseSettings):
     # RAG / knowledge base (Phase 2)
     rag_enabled: bool = True
     chroma_path: str = "./data/chroma"
+    chroma_host: str | None = None
+    chroma_port: int = Field(default=8000, ge=1, le=65_535)
+    chroma_ssl: bool = False
     chroma_collection: str = "agentops_documents"
     embedding_provider: str = "fastembed"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
@@ -102,11 +105,18 @@ class Settings(BaseSettings):
     semantic_cache_similarity_threshold: float = Field(default=0.95, ge=0.0, le=1.0)
     semantic_cache_timeout_seconds: float = Field(default=1.5, gt=0, le=30)
     semantic_cache_prompt_version: str | None = None
+    # Tenant/user namespacing of cached answers. Disabling this is only safe for
+    # single-tenant local deployments.
+    semantic_cache_tenant_isolation: bool = True
 
     # Observability (Phase 6)
     observability_enabled: bool = False
     observability_capture_content: bool = False
     observability_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    # Privacy-safe in-process trace buffer used by the dashboard. It records
+    # span metadata only; content capture still follows OBSERVABILITY_CAPTURE_CONTENT.
+    observability_local_traces: bool = True
+    observability_local_trace_limit: int = Field(default=200, ge=10, le=5_000)
     otel_service_name: str = "agentops-ai"
     otel_exporter_otlp_endpoint: str | None = None
     otel_exporter_otlp_headers: str | None = None
@@ -119,6 +129,28 @@ class Settings(BaseSettings):
     langfuse_host: str = "https://cloud.langfuse.com"
     langfuse_environment: str | None = None
     langfuse_release: str | None = None
+
+    # Evaluations (Phase 7)
+    evaluations_enabled: bool = True
+    evaluations_llm_judge_default: bool = False
+    evaluations_ragas_enabled: bool = False
+    evaluations_data_dir: str = "./data/evaluations"
+    evaluations_max_batch_size: int = Field(default=100, ge=1, le=1_000)
+    evaluations_max_history: int = Field(default=1_000, ge=10, le=100_000)
+    evaluations_regression_threshold: float = Field(default=0.05, ge=0.0, le=1.0)
+    evaluations_pass_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+
+    # Persistence (Phase 9)
+    database_url: str | None = None
+    database_auto_create: bool = False
+    database_echo: bool = False
+
+    # API protection (Phase 9)
+    api_key: SecretStr | None = None
+    api_key_header: str = "X-API-Key"
+    rate_limit_enabled: bool = False
+    rate_limit_requests: int = Field(default=120, ge=1, le=100_000)
+    rate_limit_window_seconds: int = Field(default=60, ge=1, le=86_400)
 
     @field_validator("log_level")
     @classmethod
@@ -161,6 +193,7 @@ class Settings(BaseSettings):
         "openrouter_api_key",
         "langfuse_public_key",
         "langfuse_secret_key",
+        "api_key",
         mode="before",
     )
     @classmethod
@@ -168,6 +201,41 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _empty_database_url_to_none(cls, value: object) -> object:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            if stripped.startswith("postgresql://") or stripped.startswith("postgres://"):
+                stripped = "postgresql+asyncpg://" + stripped.split("://", 1)[1]
+            if stripped.startswith("sqlite:///"):
+                stripped = "sqlite+aiosqlite:///" + stripped.split(":///", 1)[1]
+            return stripped
+        return value
+
+    @field_validator("database_url")
+    @classmethod
+    def _validate_database_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlparse(value)
+        if not parsed.scheme.startswith(("postgresql", "sqlite")):
+            raise ValueError(
+                "DATABASE_URL must use postgresql+asyncpg://, postgresql://, "
+                "sqlite+aiosqlite:///, or sqlite:///"
+            )
+        return value
+
+    @field_validator("api_key_header")
+    @classmethod
+    def _validate_api_key_header(cls, value: str) -> str:
+        header = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", header):
+            raise ValueError("API_KEY_HEADER must be a valid HTTP header name")
+        return header
 
     @field_validator("otel_exporter_otlp_endpoint", mode="before")
     @classmethod
@@ -278,6 +346,14 @@ class Settings(BaseSettings):
             raise ValueError("RAG_CHUNK_OVERLAP must be smaller than RAG_CHUNK_SIZE")
         if self.rag_top_k > self.rag_max_top_k:
             raise ValueError("RAG_TOP_K must not exceed RAG_MAX_TOP_K")
+        if self.environment == "production":
+            if not self.has_api_key:
+                raise ValueError(
+                    "API_KEY must be set when ENVIRONMENT=production. The API must "
+                    "not be exposed without authentication."
+                )
+            if self.debug:
+                raise ValueError("DEBUG must be false when ENVIRONMENT=production")
         return self
 
     @property
@@ -303,6 +379,18 @@ class Settings(BaseSettings):
     @property
     def langfuse_configured(self) -> bool:
         return self.langfuse_enabled and self.has_langfuse_credentials
+
+    @property
+    def has_api_key(self) -> bool:
+        return self.api_key is not None and bool(self.api_key.get_secret_value().strip())
+
+    @property
+    def database_configured(self) -> bool:
+        return bool(self.database_url)
+
+    @property
+    def evaluations_judge_available(self) -> bool:
+        return self.has_openrouter_api_key and bool(self.evaluation_model)
 
     @property
     def observability_exporters(self) -> list[str]:

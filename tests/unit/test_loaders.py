@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import zipfile
 
 import pytest
 from pypdf import PdfWriter
@@ -89,3 +90,54 @@ def test_invalid_pdf_is_reported_as_parse_error() -> None:
 
 def test_default_title_normalizes_separators() -> None:
     assert default_title("my_report-final.md") == "my report final"
+
+
+_DOCX_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Refund policy</w:t></w:r></w:p>
+    <w:p><w:r><w:t>Within </w:t></w:r><w:r><w:t>30 days.</w:t></w:r></w:p>
+  </w:body>
+</w:document>
+"""
+
+
+def _docx_bytes(*, document_xml: str = _DOCX_XML) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("word/document.xml", document_xml)
+    return buffer.getvalue()
+
+
+def test_docx_paragraphs_are_extracted() -> None:
+    parsed = extract_document(
+        filename="policy.docx",
+        data=_docx_bytes(),
+        max_bytes=10_000,
+    )
+
+    assert parsed.text == "Refund policy\n\nWithin 30 days."
+    assert parsed.mime_type.endswith("wordprocessingml.document")
+
+
+def test_docx_without_document_xml_is_rejected() -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("word/other.xml", "<xml/>")
+
+    with pytest.raises(DocumentParseError):
+        extract_document(filename="broken.docx", data=buffer.getvalue(), max_bytes=1000)
+
+
+def test_invalid_docx_archive_is_rejected() -> None:
+    with pytest.raises(DocumentParseError):
+        extract_document(filename="broken.docx", data=b"not a zip", max_bytes=1000)
+
+
+def test_docx_with_malformed_xml_is_rejected() -> None:
+    with pytest.raises(DocumentParseError):
+        extract_document(
+            filename="broken.docx",
+            data=_docx_bytes(document_xml="<w:document>"),
+            max_bytes=1000,
+        )

@@ -18,16 +18,35 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.agent.service import AgentService
 from app.api.errors import register_exception_handlers
-from app.api.routes import agent, cache, chat, health, info, knowledge, mcp, rag
+from app.api.routes import (
+    agent,
+    cache,
+    chat,
+    evaluations,
+    health,
+    info,
+    knowledge,
+    mcp,
+    rag,
+)
+from app.api.routes import observability as observability_routes
 from app.cache.service import SemanticCacheService
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.core.request_context import RequestContextMiddleware
+from app.core.security import ApiKeyMiddleware, RateLimitMiddleware
+from app.evaluations.datasets import DatasetStore
+from app.evaluations.repository import (
+    MemoryEvaluationRepository,
+    SqlEvaluationRepository,
+)
+from app.evaluations.service import EvaluationService
 from app.llm.catalog import ModelCatalog
 from app.llm.registry import ModelRegistry
 from app.llm.service import OpenRouterLLMService
 from app.mcp.client import MCPClientService
 from app.observability.service import ObservabilityService
+from app.persistence.database import Database
 from app.rag.embeddings import build_embedding_provider
 from app.rag.service import RAGService
 from app.rag.store import ChromaChunkStore
@@ -70,9 +89,28 @@ def create_app(
     agent_service = AgentService(
         settings, llm_service, mcp_service, observability=observability
     )
+    database = Database(settings)
+    if database.enabled:
+        evaluation_repository = SqlEvaluationRepository(
+            database, max_history=settings.evaluations_max_history
+        )
+        persistence_backend = database.backend
+    else:
+        evaluation_repository = MemoryEvaluationRepository(
+            max_history=settings.evaluations_max_history
+        )
+        persistence_backend = "memory"
+    evaluation_service = EvaluationService(
+        settings,
+        datasets=DatasetStore(settings.evaluations_data_dir),
+        repository=evaluation_repository,
+        llm=llm_service,
+        persistence_backend=persistence_backend,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        await database.init()
         logger.info(
             "app_started",
             extra={
@@ -98,6 +136,9 @@ def create_app(
                 "observability_capture_content": observability.capture_content,
                 "otel_service_name": observability.service_name,
                 "langfuse_enabled": observability.langfuse_enabled,
+                "evaluations_enabled": evaluation_service.enabled,
+                "evaluation_persistence": persistence_backend,
+                "api_key_protected": settings.has_api_key,
             },
         )
         try:
@@ -106,6 +147,7 @@ def create_app(
             await cache_service.aclose()
             await rag_service.aclose()
             await llm_service.aclose()
+            await database.aclose()
             await observability.aclose()
             logger.info("app_stopped", extra={"service": settings.app_name})
 
@@ -137,8 +179,14 @@ def create_app(
     app.state.mcp_service = mcp_service
     app.state.agent_service = agent_service
     app.state.observability = observability
+    app.state.database = database
+    app.state.evaluations_service = evaluation_service
 
-    app.add_middleware(RequestContextMiddleware, observability=observability)
+    # Starlette applies the last-added middleware first, so the request context
+    # stays outermost (request IDs and access logs cover auth failures) and CORS
+    # runs before authentication so browser preflight requests succeed.
+    app.add_middleware(ApiKeyMiddleware, settings=settings)
+    app.add_middleware(RateLimitMiddleware, settings=settings)
     origins = settings.cors_origin_list
     app.add_middleware(
         CORSMiddleware,
@@ -148,6 +196,7 @@ def create_app(
         allow_headers=["*"],
         expose_headers=["X-Request-ID"],
     )
+    app.add_middleware(RequestContextMiddleware, observability=observability)
 
     app.include_router(health.router)
     app.include_router(info.router, prefix=settings.api_prefix)
@@ -157,6 +206,8 @@ def create_app(
     app.include_router(mcp.router, prefix=settings.api_prefix)
     app.include_router(agent.router, prefix=settings.api_prefix)
     app.include_router(cache.router, prefix=settings.api_prefix)
+    app.include_router(evaluations.router, prefix=settings.api_prefix)
+    app.include_router(observability_routes.router, prefix=settings.api_prefix)
 
     register_exception_handlers(app)
 

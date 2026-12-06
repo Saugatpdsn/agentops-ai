@@ -199,6 +199,27 @@ class CacheUnavailableError(AppError):
     status_code = 503
 
 
+class EvaluationDisabledError(AppError):
+    code = "evaluations_disabled"
+    status_code = 503
+
+
+class EvaluationNotFoundError(AppError):
+    code = "evaluation_not_found"
+    status_code = 404
+
+
+class DatasetNotFoundError(AppError):
+    code = "evaluation_dataset_not_found"
+    status_code = 404
+
+
+class PersistenceUnavailableError(AppError):
+    code = "persistence_unavailable"
+    status_code = 503
+    retryable = True
+
+
 def sanitize_provider_message(value: Any, *, limit: int = 500) -> str:
     """Redact credentials and truncate provider messages before logging/returning."""
 

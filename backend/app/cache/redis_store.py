@@ -19,7 +19,7 @@ from uuid import uuid4
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
-from app.cache.types import CacheRecord, CacheStoreStats
+from app.cache.types import CacheEntry, CacheRecord, CacheStoreStats
 from app.core.config import Settings
 from app.core.logging import get_logger
 
@@ -326,6 +326,51 @@ class RedisVectorCacheStore:
             errors=_int("errors"),
             entries=entries,
         )
+
+    async def list_entries(self, *, limit: int = 50) -> list[CacheEntry]:
+        entries: list[CacheEntry] = []
+        scanned = 0
+        async for key in self._client.scan_iter(
+            match=f"{self._entry_prefix}*", count=200
+        ):
+            scanned += 1
+            if scanned > max(limit * 10, 200):
+                break
+            raw = await self._client.hgetall(key)
+            if not raw:
+                continue
+            fields = {_decode(name): value for name, value in raw.items()}
+            try:
+                created_at = float(_decode(fields.get("created_at", 0.0)))
+            except (TypeError, ValueError):
+                created_at = 0.0
+            try:
+                hit_count = int(float(_decode(fields.get("hit_count", 0))))
+            except (TypeError, ValueError):
+                hit_count = 0
+            try:
+                pttl = int(await self._client.pttl(key))
+            except Exception:  # pragma: no cover - Redis already failing
+                pttl = -1
+            entries.append(
+                CacheEntry(
+                    key=_decode(key),
+                    namespace=_decode(fields.get("namespace", "")),
+                    model=_decode(fields.get("model", "")),
+                    prompt_version=_decode(fields.get("prompt_version", "")),
+                    created_at=created_at,
+                    hit_count=hit_count,
+                    answer_chars=len(_decode(fields.get("answer", ""))),
+                    ttl_seconds=round(pttl / 1000, 2) if pttl > 0 else None,
+                )
+            )
+        entries.sort(key=lambda item: item.created_at, reverse=True)
+        return entries[: max(1, min(limit, 500))]
+
+    async def delete_entry(self, key: str) -> bool:
+        if not key.startswith(self._entry_prefix):
+            return False
+        return bool(await self._client.delete(key))
 
     async def clear(self) -> int:
         deleted = 0

@@ -260,6 +260,7 @@ class RAGService:
                 self._observability.record_retrieval(
                     hits=0, top_k=effective_top_k, latency_ms=latency_ms
                 )
+                self._observability.record_retrieval_error()
                 raise
 
             latency_ms = round((time.perf_counter() - started) * 1000, 2)

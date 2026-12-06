@@ -67,7 +67,7 @@ async def test_disabled_cache_does_not_embed_or_touch_the_store() -> None:
 
 
 async def test_miss_records_analytics_and_reuses_the_embedded_vector() -> None:
-    service, embeddings, store = _service()
+    service, embeddings, store = _service(semantic_cache_tenant_isolation=False)
 
     lookup = await service.lookup(
         "rag",
@@ -259,3 +259,35 @@ async def test_prompt_version_is_derived_when_not_configured() -> None:
 
     assert service.prompt_version.startswith("rag-1-")
     assert len(service.prompt_version) > len("rag-1-")
+
+
+async def test_tenant_isolation_scopes_cache_keys() -> None:
+    from app.core.context import reset_tenant_id, set_tenant_id
+
+    service, _, store = _service()
+    token_a = set_tenant_id("tenant-a")
+    try:
+        await service.lookup(
+            "rag",
+            "What is the refund window?",
+            context_hash="ctx",
+            params_hash="params",
+        )
+    finally:
+        reset_tenant_id(token_a)
+    assert store.last_search is not None
+    assert store.last_search["namespace"] == "rag:tenant:tenant-a"
+
+    token_b = set_tenant_id("tenant-b")
+    try:
+        lookup = await service.lookup(
+            "rag",
+            "What is the refund window?",
+            context_hash="ctx",
+            params_hash="params",
+        )
+    finally:
+        reset_tenant_id(token_b)
+    assert lookup.hit is False
+    assert store.last_search is not None
+    assert store.last_search["namespace"] == "rag:tenant:tenant-b"

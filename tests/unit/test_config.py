@@ -247,3 +247,35 @@ def test_observability_exporters_include_otlp_when_configured() -> None:
 def test_invalid_otel_endpoint_is_rejected() -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, otel_exporter_otlp_endpoint="not-a-url")
+
+
+def test_production_requires_an_api_key_and_disables_debug() -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, environment="production", api_key=None)
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            environment="production",
+            api_key="secret",
+            debug=True,
+        )
+
+    settings = Settings(
+        _env_file=None,
+        environment="production",
+        api_key="secret",
+        debug=False,
+    )
+    assert settings.has_api_key is True
+
+
+def test_database_url_is_normalized_and_validated() -> None:
+    postgres = Settings(_env_file=None, database_url="postgresql://user:pw@db:5432/app")
+    assert postgres.database_url == "postgresql+asyncpg://user:pw@db:5432/app"
+
+    sqlite = Settings(_env_file=None, database_url="sqlite:///./data/test.db")
+    assert sqlite.database_url == "sqlite+aiosqlite:///./data/test.db"
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, database_url="mysql://user:pw@db/app")

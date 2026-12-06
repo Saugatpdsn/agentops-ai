@@ -1,10 +1,10 @@
 # AgentOps AI
 
-AgentOps AI is an AI engineering portfolio project that will combine **MCP tool use, LLM observability, evaluations, RAG, and semantic caching** into one integrated knowledge assistant.
+AgentOps AI is an AI engineering portfolio project that combines **MCP tool use, LLM observability, evaluations, RAG, and semantic caching** into one integrated knowledge assistant.
 
-This repository currently contains **Phase 1 (the centralized OpenRouter LLM gateway), Phase 2 (local document RAG with citations), Phase 3 (MCP client plus knowledge and research tool servers), Phase 4 (a bounded LangGraph agent that orchestrates those tools), Phase 5 (a Redis semantic cache for grounded answers), and Phase 6 (optional Langfuse and OpenTelemetry tracing and metrics)**. Later phases add Ragas evaluations, the Streamlit dashboard, PostgreSQL, and Docker Compose.
+This repository contains **all nine phases**: the centralized OpenRouter LLM gateway (1), local document RAG with citations (2), MCP client plus knowledge and research tool servers (3), a bounded LangGraph agent (4), a Redis semantic cache (5), Langfuse/OpenTelemetry observability (6), Ragas and deterministic evaluations (7), a multipage Streamlit dashboard (8), and PostgreSQL/Alembic persistence with Docker Compose and security hardening (9).
 
-> Phases 1–6 are real, runnable, and tested. The roadmap and current limitations are listed below.
+> Every phase is real, runnable, and covered by tests. Optional integrations (Langfuse, OTLP, Ragas, LLM judging, API keys, rate limiting, Redis, PostgreSQL) stay opt-in, and unavailable values are reported honestly instead of being replaced with fabricated numbers.
 
 ---
 
@@ -104,7 +104,38 @@ Implemented and tested:
 - Content capture is off by default, so prompts, answers, document text, tool arguments, and tool output are not exported unless explicitly enabled.
 - Fail-open behavior: missing credentials, an unavailable collector, or SDK initialization errors never break an API request. The default suite needs no Langfuse account or collector.
 
-Not implemented yet (later phases): Ragas evaluations, Streamlit dashboard, PostgreSQL/Alembic, Docker Compose.
+### Phase 7 — evaluations
+
+Implemented and tested:
+
+- Deterministic evaluators for faithfulness, answer relevancy, context precision, context recall, citation accuracy, tool selection accuracy, retrieval quality, and response latency.
+- Optional LLM judge through the `evaluation` model role (OpenRouter only) and an optional Ragas adapter; both are opt-in, record the evaluator model and latency, and fall back to deterministic scores with a warning on failure.
+- Every metric carries a `method` (`deterministic`, `llm_judged`, `ragas`), and a metric that cannot be computed is `null` with an explanation — never a silent `0`.
+- Versioned JSON datasets with validation, single-case runs, batch runs, append-only history, failed-case preservation, and model/prompt-version comparison.
+- Regression testing against the most recent comparable run, with `regressed`, `improved`, and `insufficient_data` outcomes.
+- `POST /evaluations/run`, `POST /evaluations/run-batch`, `GET /evaluations/results`, `GET /evaluations/metrics`, `GET /evaluations/datasets`, plus detail, comparison, and dataset CRUD routes.
+- SQLAlchemy-backed run/case history when `DATABASE_URL` is set; in-memory history otherwise. Offline tests never make paid calls.
+
+### Phase 8 — Streamlit dashboard
+
+Implemented and verified:
+
+- Multipage Streamlit app: Overview, AI Playground, MCP Explorer, Observability, Evaluations, Cache Analytics, and Document Management.
+- Real FastAPI calls only, with configurable timeouts, request IDs in error messages, and no fabricated fallbacks.
+- Reusable API client, UI primitives, and Plotly charts; loading spinners, empty states, and explicit `Unavailable` labels for missing values.
+- Streaming chat, grounded RAG citations, agent tool calls, MCP tool discovery/invocation, local trace inspection, cache invalidation, and PDF/DOCX/TXT/Markdown upload.
+- Content fields appear only when `OBSERVABILITY_CAPTURE_CONTENT=true`; hidden reasoning is never requested or displayed.
+
+### Phase 9 — deployment, persistence, and hardening
+
+Implemented and tested:
+
+- Docker Compose stack for FastAPI, Streamlit, PostgreSQL, Redis Stack, and ChromaDB, with named volumes and health-check-gated startup.
+- Alpine/Slim production images, a non-secret `.env.example`, an Alembic migration for evaluation history, and a systemd unit example.
+- Optional `X-API-Key` authentication; `ENVIRONMENT=production` refuses to start without `API_KEY` or with `DEBUG=true`.
+- Opt-in fixed-window rate limiting, safe error envelopes, CORS controls, upload size/extension/archive validation, SSRF protection, and tenant-scoped cache namespaces.
+- Database readiness checks, graceful shutdown, privacy-safe local trace buffering, and fail-open cache/observability behavior.
+- Expanded unit and integration tests for evaluations, datasets, persistence, security, observability endpoints, cache analytics, and DOCX loading.
 
 ---
 
@@ -323,7 +354,54 @@ Prompts and outputs are **not** captured by default. Set `OBSERVABILITY_CAPTURE_
 .\.venv\Scripts\python.exe -m ruff check backend tests
 ```
 
-Expected: **221 passed, 3 skipped**. The skipped tests are opt-in live tests (OpenRouter completion, real embedding download, and Redis Stack cache). No Langfuse or OTLP collector is required.
+Expected: **270 passed, 3 skipped**. The skipped tests are opt-in live tests (OpenRouter completion, real embedding download, and Redis Stack cache). No Langfuse or OTLP collector is required.
+
+### 11. Run the Streamlit dashboard
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dashboard]"
+.\.venv\Scripts\python.exe -m streamlit run frontend/app.py
+```
+
+Open <http://localhost:8501>. The dashboard reads `AGENTOPS_API_URL` (default `http://localhost:8000`); when the API sets `API_KEY`, set the same value in `AGENTOPS_API_KEY`.
+
+### 12. Run evaluations
+
+```powershell
+# Create a dataset
+$dataset = Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/v1/evaluations/datasets `
+  -ContentType "application/json" `
+  -Body (@{
+    name = "Refunds"
+    cases = @(@{
+      question = "What is the refund window?"
+      ground_truth = "Refunds are accepted within 30 days."
+      generated_answer = "Refunds are accepted within 30 days."
+      retrieved_contexts = @("Refunds are accepted within 30 days.")
+    })
+  } | ConvertTo-Json -Depth 6)
+
+# Run the dataset, then read history and metrics
+Invoke-RestMethod -Method Post `
+  -Uri http://localhost:8000/api/v1/evaluations/run-batch `
+  -ContentType "application/json" `
+  -Body (@{ dataset_id = $dataset.dataset_id } | ConvertTo-Json)
+Invoke-RestMethod http://localhost:8000/api/v1/evaluations/results
+Invoke-RestMethod http://localhost:8000/api/v1/evaluations/metrics
+```
+
+Deterministic metrics are used by default. LLM judging and Ragas are opt-in and billable.
+
+### 13. Run the full stack with Docker Compose
+
+```powershell
+Copy-Item .env.example .env
+# Set OPENROUTER_API_KEY, OPENROUTER_MODEL, POSTGRES_PASSWORD, and API_KEY
+docker compose up --build
+```
+
+The API listens on <http://localhost:8000> and the dashboard on <http://localhost:8501>. PostgreSQL, Redis Stack, and ChromaDB persist to named volumes; the API runs `alembic upgrade head` before starting. See `docs/phase-9.md` for the services, migrations, and security notes.
 
 ---
 
@@ -359,6 +437,9 @@ All settings are environment variables, loaded from `.env` when present.
 | `EMBEDDING_CACHE_DIR` | No | `./data/embeddings` | Model download/cache directory. |
 | `EMBEDDING_BATCH_SIZE` | No | `32` | Documents per embedding batch (1–256). |
 | `CHROMA_PATH` | No | `./data/chroma` | Local ChromaDB persistence directory. |
+| `CHROMA_HOST` | No | unset | Use a ChromaDB HTTP server instead of local persistence (Compose sets `chroma`). |
+| `CHROMA_PORT` | No | `8000` | ChromaDB server port when `CHROMA_HOST` is set. |
+| `CHROMA_SSL` | No | `false` | Use HTTPS for the ChromaDB server. |
 | `CHROMA_COLLECTION` | No | `agentops_documents` | Chroma collection name. |
 | `RAG_CHUNK_SIZE` | No | `900` | Maximum characters per chunk (100–8000). |
 | `RAG_CHUNK_OVERLAP` | No | `150` | Overlap characters; must be below chunk size. |
@@ -394,9 +475,12 @@ All settings are environment variables, loaded from `.env` when present.
 | `SEMANTIC_CACHE_SIMILARITY_THRESHOLD` | No | `0.95` | Minimum cosine similarity for a hit. |
 | `SEMANTIC_CACHE_TIMEOUT_SECONDS` | No | `1.5` | Redis connect/command timeout. |
 | `SEMANTIC_CACHE_PROMPT_VERSION` | No | derived | Optional override; empty derives from the grounded prompt text. |
+| `SEMANTIC_CACHE_TENANT_ISOLATION` | No | `true` | Scope cache namespaces by `X-Tenant-ID`/`X-User-ID`. |
 | `OBSERVABILITY_ENABLED` | No | `false` | Enable tracing and metrics. |
 | `OBSERVABILITY_CAPTURE_CONTENT` | No | `false` | Include prompts, answers, tool input, and tool output in spans. |
 | `OBSERVABILITY_TIMEOUT_SECONDS` | No | `5` | Exporter timeout. |
+| `OBSERVABILITY_LOCAL_TRACES` | No | `true` | Keep privacy-safe trace metadata for the dashboard. |
+| `OBSERVABILITY_LOCAL_TRACE_LIMIT` | No | `200` | Maximum number of local trace spans retained. |
 | `OTEL_SERVICE_NAME` | No | `agentops-ai` | OpenTelemetry resource service name. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | No | unset | OTLP/HTTP base URL; enables trace and metric export. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | No | unset | Comma-separated `key=value` exporter headers. |
@@ -409,8 +493,26 @@ All settings are environment variables, loaded from `.env` when present.
 | `LANGFUSE_HOST` | No | `https://cloud.langfuse.com` | Langfuse host (cloud or self-hosted). |
 | `LANGFUSE_ENVIRONMENT` | No | `ENVIRONMENT` | Optional Langfuse environment override. |
 | `LANGFUSE_RELEASE` | No | `APP_VERSION` | Optional Langfuse release override. |
+| `EVALUATIONS_ENABLED` | No | `true` | Enable evaluation routes and history. |
+| `EVALUATIONS_LLM_JUDGE_DEFAULT` | No | `false` | Use the OpenRouter evaluation model by default. |
+| `EVALUATIONS_RAGAS_ENABLED` | No | `false` | Use Ragas when the optional package is installed. |
+| `EVALUATIONS_DATA_DIR` | No | `./data/evaluations` | JSON dataset storage directory. |
+| `EVALUATIONS_MAX_BATCH_SIZE` | No | `100` | Maximum cases per batch run. |
+| `EVALUATIONS_MAX_HISTORY` | No | `1000` | In-memory run-history limit. |
+| `EVALUATIONS_REGRESSION_THRESHOLD` | No | `0.05` | Metric delta that counts as a regression/improvement. |
+| `EVALUATIONS_PASS_THRESHOLD` | No | `0.5` | Composite score required for a passing case. |
+| `DATABASE_URL` | No | unset | Async SQLAlchemy URL; enables persistent evaluation history. |
+| `DATABASE_AUTO_CREATE` | No | `false` | Create tables automatically (development/SQLite). |
+| `DATABASE_ECHO` | No | `false` | Log SQL statements (never enable in production). |
+| `API_KEY` | No | unset | Enables API-key authentication on non-public routes. |
+| `API_KEY_HEADER` | No | `X-API-Key` | Header carrying the API key. |
+| `RATE_LIMIT_ENABLED` | No | `false` | Enable the fixed-window rate limiter. |
+| `RATE_LIMIT_REQUESTS` | No | `120` | Requests allowed per window. |
+| `RATE_LIMIT_WINDOW_SECONDS` | No | `60` | Rate-limit window length. |
 
-`DATABASE_URL` remains a later-phase setting and is not consumed yet.
+`ENVIRONMENT=production` requires a non-empty `API_KEY` and `DEBUG=false`. With
+`DATABASE_URL` set, run `alembic -c backend/alembic.ini upgrade head` before
+starting the API (the Compose image does this automatically).
 
 ---
 
@@ -419,13 +521,13 @@ All settings are environment variables, loaded from `.env` when present.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Liveness with version and request ID. |
-| `GET` | `/health/ready` | Checks API key and primary model; when RAG is enabled, also checks the Chroma collection; when the cache is enabled, checks Redis. Returns `503` when not ready. |
+| `GET` | `/health/ready` | Checks API key and primary model; when RAG is enabled, also checks the Chroma collection; when the cache is enabled, checks Redis; when a database is configured, checks connectivity. Returns `503` when not ready. |
 | `GET` | `/api/v1/info` | Sanitized runtime configuration and honest feature flags. |
 | `GET` | `/api/v1/models` | Configured roles, catalog metadata, and verified capabilities. `?refresh=true` bypasses the catalog cache. |
 | `POST` | `/api/v1/chat` | Non-streaming chat through OpenRouter. |
 | `POST` | `/api/v1/chat/stream` | SSE stream of `token`, `done`, and `error` events. |
 | `POST` | `/api/v1/knowledge/documents` | Ingest raw text/Markdown as a document. |
-| `POST` | `/api/v1/knowledge/documents/upload` | Upload a `.txt`, `.md`, or `.pdf` file. |
+| `POST` | `/api/v1/knowledge/documents/upload` | Upload a `.txt`, `.md`, `.markdown`, `.pdf`, or `.docx` file. |
 | `GET` | `/api/v1/knowledge/documents` | List ingested documents. |
 | `GET` | `/api/v1/knowledge/documents/{id}` | Document summary plus ordered chunks. |
 | `DELETE` | `/api/v1/knowledge/documents/{id}` | Delete a document and its chunks. |
@@ -437,7 +539,24 @@ All settings are environment variables, loaded from `.env` when present.
 | `POST` | `/api/v1/mcp/tools/call` | Invoke an MCP tool with JSON arguments. |
 | `POST` | `/api/v1/agent/run` | Run the bounded LangGraph agent with optional MCP tools. |
 | `GET` | `/api/v1/cache/stats` | Cache configuration, availability, counters, entries, and hit rate. |
+| `GET` | `/api/v1/cache/entries` | List cache entries with TTL and answer-size metadata. |
+| `DELETE` | `/api/v1/cache/entries/{key}` | Delete one cache entry. |
+| `GET` | `/api/v1/cache/analytics` | Cache counters plus recent similarity lookups. |
 | `POST` | `/api/v1/cache/clear` | Delete all cache entries and reset counters. |
+| `GET` | `/api/v1/observability/traces` | Privacy-safe local trace summaries (`name`, `request_id` filters). |
+| `GET` | `/api/v1/observability/traces/{trace_id}` | Span hierarchy for one trace. |
+| `DELETE` | `/api/v1/observability/traces` | Clear the local trace buffer. |
+| `GET` | `/api/v1/observability/metrics` | Runtime counters, latency, tokens, cost availability, and cache samples. |
+| `POST` | `/api/v1/evaluations/run` | Score one ad-hoc evaluation case. |
+| `POST` | `/api/v1/evaluations/run-batch` | Score a dataset or explicit case list. |
+| `GET` | `/api/v1/evaluations/results` | List historical runs with filters. |
+| `GET` | `/api/v1/evaluations/results/{run_id}` | Full run with case-level metrics. |
+| `GET` | `/api/v1/evaluations/metrics` | Aggregated metrics for a recent window. |
+| `GET` | `/api/v1/evaluations/comparison` | Latest comparable batch runs for model/prompt comparison. |
+| `GET` | `/api/v1/evaluations/datasets` | List datasets. |
+| `POST` | `/api/v1/evaluations/datasets` | Create a dataset. |
+| `GET` | `/api/v1/evaluations/datasets/{dataset_id}` | Dataset detail with cases. |
+| `DELETE` | `/api/v1/evaluations/datasets/{dataset_id}` | Delete a dataset. |
 | `GET` | `/docs` | Swagger UI. |
 | `GET` | `/openapi.json` | OpenAPI schema. |
 
@@ -553,7 +672,7 @@ Values above illustrate the shape, not a real response.
 
 ### Centralized gateway
 
-All model calls go through `backend/app/llm/service.py`. The Streamlit dashboard (Phase 8) will only talk to FastAPI; the API key never leaves the backend.
+All model calls go through `backend/app/llm/service.py`. The Streamlit dashboard (Phase 8) talks only to FastAPI; the API key never leaves the backend.
 
 ### Model roles
 
@@ -762,7 +881,7 @@ API keys and bearer tokens are redacted from provider error messages before logg
 
 ## Observability
 
-Phase 6 adds optional Langfuse and OpenTelemetry instrumentation on top of the existing structured logs. The integration is centralized in `backend/app/observability/` and is disabled by default.
+Phases 6 and 9 add optional Langfuse and OpenTelemetry instrumentation on top of the existing structured logs, plus a local privacy-safe trace buffer for the dashboard. The integration is centralized in `backend/app/observability/` and is disabled by default.
 
 ### Correlation
 
@@ -810,6 +929,16 @@ OpenTelemetry metrics are created when `OBSERVABILITY_ENABLED=true` and an OTLP 
 | `agentops.cache.hits` | counter | Cache hits. |
 | `agentops.cache.latency_ms` | histogram | Cache lookup latency. |
 
+### Local traces and runtime metrics
+
+`OBSERVABILITY_LOCAL_TRACES=true` (default) keeps a bounded, in-process buffer of
+span metadata: trace/span IDs, parent/child relationships, durations, status,
+and non-sensitive attributes. It never stores prompts or answers unless
+`OBSERVABILITY_CAPTURE_CONTENT=true`. `GET /api/v1/observability/traces`
+powers the dashboard without a Langfuse account or collector, and
+`GET /api/v1/observability/metrics` reports honest runtime counters including
+whether provider-reported cost was actually available.
+
 ### Langfuse and OTLP
 
 - Langfuse uses the official SDK and the same `TracerProvider` as the OTel spans, so a trace appears as one tree in both backends.
@@ -827,102 +956,59 @@ OpenTelemetry metrics are created when `OBSERVABILITY_ENABLED=true` and an OTLP 
 ```text
 agentops-ai/
 ├── backend/
+│   ├── alembic.ini
+│   ├── migrations/
+│   │   ├── env.py
+│   │   └── versions/20260101_0001_evaluation_history.py
 │   └── app/
 │       ├── api/
 │       │   ├── deps.py
 │       │   ├── errors.py
 │       │   └── routes/
 │       │       ├── agent.py
+│       │       ├── cache.py
 │       │       ├── chat.py
+│       │       ├── evaluations.py
 │       │       ├── health.py
 │       │       ├── info.py
 │       │       ├── knowledge.py
 │       │       ├── mcp.py
+│       │       ├── observability.py
 │       │       └── rag.py
 │       ├── agent/
-│       │   ├── service.py
-│       │   └── types.py
 │       ├── cache/
-│       │   ├── redis_store.py
-│       │   ├── service.py
-│       │   └── types.py
-│       ├── core/
-│       │   ├── config.py
-│       │   ├── context.py
-│       │   ├── errors.py
-│       │   ├── logging.py
-│       │   └── request_context.py
+│       ├── core/                     # settings, errors, logging, security, context
+│       ├── evaluations/              # metrics, datasets, judge, Ragas adapter, repositories
 │       ├── llm/
-│       │   ├── catalog.py
-│       │   ├── errors.py
-│       │   ├── registry.py
-│       │   ├── service.py
-│       │   └── types.py
 │       ├── mcp/
-│       │   ├── client.py
-│       │   ├── servers/
-│       │   │   ├── knowledge_server.py
-│       │   │   └── research_server.py
-│       │   └── types.py
-│       ├── observability/
-│       │   ├── __init__.py
-│       │   └── service.py
+│       ├── observability/            # OTel/Langfuse service + local trace loop
+│       ├── persistence/              # async SQLAlchemy engine and health
 │       ├── rag/
-│       │   ├── chunking.py
-│       │   ├── embeddings.py
-│       │   ├── loaders.py
-│       │   ├── prompts.py
-│       │   ├── service.py
-│       │   ├── store.py
-│       │   └── types.py
 │       ├── schemas/
-│       │   ├── __init__.py
-│       │   └── mappers.py
 │       └── main.py
+├── frontend/
+│   ├── app.py                        # Overview
+│   ├── pages/                        # Playground, MCP, Observability, Evals, Cache, Documents
+│   ├── components/                   # api client, UI primitives, Plotly charts
+│   ├── .streamlit/config.toml
+│   ├── Dockerfile
+│   └── requirements.txt
 ├── tests/
-│   ├── integration/
-│   │   ├── test_agent_api.py
-│   │   ├── test_api.py
-│   │   ├── test_cache_api.py
-│   │   ├── test_chroma_store.py
-│   │   ├── test_knowledge_api.py
-│   │   ├── test_mcp_api.py
-│   │   ├── test_mcp_service.py
-│   │   ├── test_rag_cache.py
-│   │   └── test_rag_service.py
-│   ├── unit/
-│   │   ├── test_agent_service.py
-│   │   ├── test_cache_redis_store.py
-│   │   ├── test_catalog.py
-│   │   ├── test_chunking.py
-│   │   ├── test_config.py
-│   │   ├── test_errors.py
-│   │   ├── test_loaders.py
-│   │   ├── test_mcp_knowledge.py
-│   │   ├── test_mcp_research.py
-│   │   ├── test_observability.py
-│   │   ├── test_prompts.py
-│   │   ├── test_registry.py
-│   │   ├── test_semantic_cache.py
-│   │   └── test_service.py
-│   ├── live/
-│   │   ├── test_embeddings_live.py
-│   │   ├── test_openrouter_live.py
-│   │   └── test_redis_cache_live.py
+│   ├── integration/                  # API, RAG, cache, evaluations, observability, security
+│   ├── unit/                         # services, metrics, datasets, config, loaders
+│   ├── live/                         # opt-in real provider/embedding/Redis tests
 │   ├── fakes.py
 │   └── conftest.py
 ├── docs/
 │   ├── architecture.md
-│   ├── phase-1.md
-│   ├── phase-2.md
-│   ├── phase-3.md
-│   ├── phase-4.md
-│   ├── phase-5.md
-│   └── phase-6.md
-├── data/                       # local Chroma + embedding cache (gitignored)
+│   └── phase-1.md … phase-9.md
+├── deploy/
+│   └── agentops-api.service
+├── data/                             # Chroma, embeddings, datasets, SQLite (gitignored)
+├── docker-compose.yml
+├── Dockerfile
+├── .dockerignore
 ├── .env.example
-├── .gitattributes
-├── .gitignore
 ├── pyproject.toml
 └── README.md
 ```
@@ -939,6 +1025,9 @@ The default suite uses mocks and fake embeddings, and makes **no real API calls 
 - Phase 4: LangGraph tool-call/final-answer flow, MCP tool argument forwarding, tool-error observations, step-limit synthesis, direct-answer fallback when tools are absent or disabled, bindability refusal, agent-disabled behavior, agent API response shape, validation errors, and aggregated usage/trace metadata.
 - Phase 5: cache policy (disabled, miss, hit, threshold, version/context/parameter matching, fail-open), Redis command construction and replies, RAG cache integration, history bypass, cache API, readiness, and cache metadata.
 - Phase 6: disabled/no-op behavior, in-memory span and metric collection, content-capture privacy, LLM/agent/RAG/cache/MCP instrumentation, request-ID and trace-ID correlation, configuration validation, and `/api/v1/info` reporting.
+- Phase 7: deterministic metric bounds and unavailable-value semantics, composite scoring, set F1, dataset validation/persistence, single and batch runs, failed-case preservation, missing ground truth, regression comparison, LLM-judge/Ragas fallback without paid calls, SQL/SQLite persistence across reopen, and the required API routes.
+- Phase 8: the dashboard is compile-checked and imports only the reusable HTTP client, UI, and chart components; every number comes from a live API response and errors render an explicit message.
+- Phase 9: API-key and rate-limit middleware, production settings validation, database URL normalization, readiness checks, local trace endpoints, cache entries/analytics/tenant isolation, and DOCX archive/XML validation.
 
 ### Live smoke tests
 
@@ -983,7 +1072,7 @@ In this environment, the public model catalog was verified live, and the real Fa
   - `opentelemetry-sdk 1.45.3`
   - `opentelemetry-exporter-otlp-proto-http 1.45.3`
 - `langchain-openrouter` is classified as **Beta** upstream. It is pinned exactly to `0.3.0` so future releases do not change behavior silently.
-- `langchain-openrouter 0.3.0` requires `langchain-core >= 1.8.3` and `openrouter >= 0.9.2`. `langgraph 1.2.25` was verified against the installed `langchain-core 1.8.5`; Ragas must still be checked against this LangChain 1.x line before Phase 7.
+- `langchain-openrouter 0.3.0` requires `langchain-core >= 1.8.3` and `openrouter >= 0.9.2`. `langgraph 1.2.25` was verified against the installed `langchain-core 1.8.5`. The Ragas adapter is guarded and degrades to deterministic metrics when the optional package or a paid judge call is unavailable; the live Ragas path was not exercised in the offline test suite.
 - OpenRouter's current Chat Completions API returns usage and cost automatically. The deprecated `usage`/`stream_options` request parameters are intentionally not sent.
 - The catalog's `pricing.overrides` field is a list, not a string map; the parser treats pricing as opaque because it is not used.
 - Windows does not support `uvloop`; standard asyncio/uvicorn is used.
@@ -993,7 +1082,10 @@ In this environment, the public model catalog was verified live, and the real Fa
 - MCP discovery and calls start fresh subprocesses. Expect a few seconds of latency per operation on Windows; discovery results are cached but call results are not.
 - The semantic cache requires **Redis Stack** (`redis/redis-stack-server`), not a plain Redis image, because it uses RediSearch vector search.
 - Langfuse 5.3.0 and the OpenTelemetry SDK are installed. OpenTelemetry is pinned below 1.46 because the installed FastAPI version expects the older `opentelemetry._logs.get_logger` signature.
-- Ragas and Streamlit are deliberately **not installed yet** to avoid premature dependency conflicts. They will be added phase by phase with compatibility checks.
+- Phase 7–9 additions verified on this host: `sqlalchemy 2.1.10`, `alembic 1.20.1`, `aiosqlite 0.22.1`, `streamlit 1.68.0`, `plotly 5.24.1`, and `pandas 2.3.3`.
+- `ragas` remains an optional extra (`pip install -e ".[eval]"`). When it is absent, `EVALUATIONS_RAGAS_ENABLED=true` produces an explicit warning and deterministic metrics are kept; it is never silently substituted.
+- `asyncpg` is only needed for PostgreSQL (Docker Compose or a hosted database). Local development and the default test suite use in-memory history or SQLite.
+- Docker acceptance was limited to `docker compose config` in this environment because the Docker Desktop Linux engine was not running when the images were built. The Compose file validates, but the images still need a first real build on a host with Docker running.
 
 ---
 
@@ -1007,8 +1099,8 @@ In this environment, the public model catalog was verified live, and the real Fa
 | 4 | LangGraph stateful agent with MCP tool orchestration | **Implemented** |
 | 5 | Redis semantic cache with TTL, versioning, analytics | **Implemented** |
 | 6 | Langfuse + OpenTelemetry traces, metrics, request correlation | **Implemented** |
-| 7 | Ragas + custom evaluations, datasets, regressions | Planned |
-| 8 | Streamlit multipage dashboard | Planned |
-| 9 | PostgreSQL/Alembic, Docker Compose, integration tests | Planned |
+| 7 | Ragas + deterministic evaluations, datasets, regressions | **Implemented** |
+| 8 | Streamlit multipage dashboard | **Implemented** |
+| 9 | PostgreSQL/Alembic, Docker Compose, security hardening | **Implemented** |
 
-See `docs/architecture.md` for the target system architecture, `docs/phase-1.md` for Phase 1 decisions, `docs/phase-2.md` for the RAG implementation, `docs/phase-3.md` for the MCP client and tool-server details, `docs/phase-4.md` for the LangGraph agent, `docs/phase-5.md` for the Redis semantic cache, and `docs/phase-6.md` for observability.
+See `docs/architecture.md` for the target system architecture and `docs/phase-1.md` … `docs/phase-9.md` for the per-phase decisions. Phase 7 covers evaluations, Phase 8 the dashboard, and Phase 9 deployment, persistence, and hardening.

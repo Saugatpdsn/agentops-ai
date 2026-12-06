@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -59,6 +60,7 @@ class CacheStats:
     stores: int = 0
     errors: int = 0
     entries: int | None = None
+    tenant_isolation: bool = True
 
     @property
     def hit_rate(self) -> float | None:
@@ -66,3 +68,23 @@ class CacheStats:
         if total == 0:
             return None
         return round(self.hits / total, 4)
+
+
+@dataclass(frozen=True)
+class CacheEntry:
+    """Privacy-safe metadata for one cached answer."""
+
+    key: str
+    namespace: str
+    model: str
+    prompt_version: str
+    created_at: float
+    hit_count: int
+    answer_chars: int
+    ttl_seconds: int | None = None
+
+    @property
+    def age_seconds(self) -> float | None:
+        if self.created_at <= 0:
+            return None
+        return max(0.0, round(time.time() - self.created_at, 2))

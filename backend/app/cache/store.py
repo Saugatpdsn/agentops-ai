@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-from app.cache.types import CacheRecord, CacheStoreStats
+from app.cache.types import CacheEntry, CacheRecord, CacheStoreStats
 
 
 class VectorCacheStore(Protocol):
@@ -51,6 +51,10 @@ class VectorCacheStore(Protocol):
     async def record_error(self) -> None: ...
 
     async def stats(self) -> CacheStoreStats: ...
+
+    async def list_entries(self, *, limit: int = 50) -> list[CacheEntry]: ...
+
+    async def delete_entry(self, key: str) -> bool: ...
 
     async def clear(self) -> int: ...
 
