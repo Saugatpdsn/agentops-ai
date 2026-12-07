@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
@@ -70,6 +72,37 @@ def test_empty_values_become_none() -> None:
     assert settings.agent_model is None
     assert settings.fallback_model is None
     assert settings.has_openrouter_api_key is False
+
+
+def test_empty_token_limits_become_none() -> None:
+    settings = Settings(
+        _env_file=None,
+        openrouter_default_max_tokens="",
+        rag_answer_max_tokens="  ",
+    )
+
+    assert settings.openrouter_default_max_tokens is None
+    assert settings.rag_answer_max_tokens is None
+
+
+def test_shipped_env_example_builds_settings() -> None:
+    """Copying .env.example to .env must not prevent startup."""
+
+    example = Path(__file__).resolve().parents[2] / ".env.example"
+    values: dict[str, str] = {}
+    for raw_line in example.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip().lower()] = value.strip()
+
+    settings = Settings(_env_file=None, **values)
+
+    assert settings.openrouter_default_max_tokens is None
+    assert settings.rag_answer_max_tokens is None
+    assert settings.has_openrouter_api_key is False
+    assert settings.has_api_key is False
 
 
 def test_cors_origins_are_split() -> None:

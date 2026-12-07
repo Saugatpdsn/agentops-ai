@@ -202,6 +202,24 @@ class Settings(BaseSettings):
             return None
         return value
 
+    @field_validator(
+        "openrouter_default_max_tokens",
+        "rag_answer_max_tokens",
+        mode="before",
+    )
+    @classmethod
+    def _empty_token_limit_to_none(cls, value: object) -> object:
+        """Treat blank optional integer settings as unset.
+
+        ``.env.example`` intentionally ships these keys with empty values so
+        users can discover them without forcing a token limit. An empty string
+        would otherwise fail integer parsing and prevent the app from starting.
+        """
+
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("database_url", mode="before")
     @classmethod
     def _empty_database_url_to_none(cls, value: object) -> object:
